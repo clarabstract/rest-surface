@@ -1,0 +1,208 @@
+# rest-surface
+
+![AI-DECLARATION: auto](https://img.shields.io/badge/䷼%20AI--DECLARATION-auto-ede9fe?labelColor=ede9fe)
+
+> **Status: vibecoded, not reviewed.** Written by Claude, an AI coding agent,
+> in one unattended session from a brief; no human has read the code. It has
+> unit tests and tests over HTTP against a real PostgreSQL 18, but treat it as
+> unaudited: this is where the token check is enforced for REST, and its
+> parameter parser is the first code a caller's text reaches. Details in
+> [AI-DECLARATION.md](AI-DECLARATION.md).
+
+The REST surface of a service: one HTTP route per operation of its GraphQL
+schema, an OpenAPI 3.1 document describing them, the token check before a
+route is found or a body is read, and a request body limit. It runs every
+operation through [graphql-command-runner](../graphql-command-runner)'s
+`execute`, with the operation's generated response document, and verifies
+no tokens itself: `authenticate` comes from [jwt-tenant-auth](../jwt-tenant-auth).
+Node's built-in `http` only; no HTTP framework, no query-string library.
+
+## Mounting it
+
+```ts
+import { createRestSurface } from 'rest-surface';
+
+const rest = createRestSurface({
+  runner,                                  // from createCommandRunner
+  authenticate: tokenCheck.authenticate,   // from createTokenCheck
+  serviceName: 'media-wishlist',           // the OpenAPI document's title
+  maxRequestBodySize: 1024 * 1024,         // the default
+  logger,                                  // { error, warn }; console by default
+});
+
+// rest.paths: every path it answers (one per operation, and the OpenAPI document's).
+// In the host, each is a mount with the same handler:
+for (const path of rest.paths) mounts.push({ path, handle: rest.handle });
+// And, as for every surface, the server's `checkContinue` goes to the router,
+// so only the surface sends `100 Continue`, after the token check.
+```
+
+```ts
+function createRestSurface(options: RestSurfaceOptions): RestSurface;
+
+interface RestSurfaceOptions {
+  runner: Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
+  authenticate: (headers: RequestHeaders) => Promise<AuthenticateResult>;
+  serviceName: string;
+  maxRequestBodySize?: number;
+  logger?: Logger;
+}
+
+interface RestSurface {
+  readonly paths: readonly string[];
+  handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
+  readonly openApi: Readonly<Record<string, unknown>>;
+}
+```
+
+It throws a `TypeError` naming every problem with the options, and
+graphql-input-json-schema's error for an argument it can't describe (a
+custom scalar other than the framework's `Date`, `DateTime`, `Decimal` and
+`Cursor`, or a recursive input type), so a service that can't be described
+doesn't start.
+
+## Exports
+
+| Name | What it is |
+| --- | --- |
+| `createRestSurface(options)` | Above |
+| `PATH_PREFIX` | `'/api/'` |
+| `OPENAPI_PATH` | `'/api/openapi.json'` |
+| `DEFAULT_MAX_REQUEST_BODY_SIZE` | `1048576` |
+| `variablesFromParameters(args, text)`, `ParameterError`, `MAX_PARAMETERS` | The parameter parser and its limit |
+| `acceptsJson(header)` | Whether an Accept header lets the answer be JSON |
+
+## Routes
+
+- `/api/<operation>` for each query and mutation, named exactly after it.
+- A **query** answers `GET`, with its arguments in the query string, and
+  `POST`, with them in the body (for inputs too deep for a query string).
+  It runs read-only either way.
+- A **mutation** answers `POST` only.
+- `GET /api/openapi.json`: the OpenAPI document. It needs a token like any
+  route: only the host's login discovery document is served without one.
+- Every answer to a `GET` carries `Cache-Control: private`.
+
+## Parameters
+
+Query strings and form bodies (`application/x-www-form-urlencoded`) are
+split and decoded by `URLSearchParams`, then converted by the types of the
+operation's arguments (`src/parameters.ts`):
+
+| Argument type | From |
+| --- | --- |
+| `Int` | `-?[0-9]+`, as a number (graphql-js then checks the 32-bit range) |
+| `Float` | a decimal number, exponent allowed, finite |
+| `Boolean` | `true`, `false`, `1`, `0` |
+| enum | its exact value name |
+| `String`, `ID`, `Date`, `DateTime`, `Decimal`, other scalars | the text, which the runner checks |
+| list | repeated keys (`tags=a&tags=b`) or `tags[]=a`; one key gives a one-item list |
+| input object | bracket paths one level deep: `filter[min]=3&filter[colours]=RED` |
+
+- A missing parameter means not given. An empty one is `''` for a `String`
+  and bad input for anything else. Explicit null needs a JSON body.
+- Bad input (400): a key that isn't an argument or a field of one, anything
+  deeper than one bracket level, a list of input objects or of lists, a
+  repeated key for a single value, `[]` on a non-list, a malformed number or
+  Boolean.
+- **Limits:** at most `MAX_PARAMETERS` (1000) pairs, counted before any is
+  decoded. Every key must name an argument (looked up in a `Map`) or one of
+  its fields (`Object.hasOwn`), so `__proto__`, `constructor` and the like
+  are unknown parameters unless the schema declares them; the objects built
+  have no prototype. Nesting is bounded by the key grammar. The text is
+  bounded by Node's 16 KiB header limit or the body limit.
+
+A **JSON body** (`application/json`, UTF-8) must be an object whose keys are
+all arguments of the operation; it is passed as it is, explicit nulls
+included, for graphql-js to check. An empty POST body means no arguments. A
+POST's arguments come from its body only: a query string on a POST is bad
+input, as is a body on a GET.
+
+The idempotency key is an ordinary argument, `idempotencyKey`, which the
+runner adds to every mutation not declared idempotent.
+
+## Answers
+
+Every answer is `application/json; charset=utf-8`.
+
+| Outcome | Status | Body |
+| --- | --- | --- |
+| Success | 200 | the operation's result: its generated response, each link to another entity as the bare ID (a list of links as a list of IDs) |
+| A declared error in the payload | 409, or 404 for `NotFound` | the payload as it is; its `errors` list holds each error's `__typename` and fields |
+| A query for one record that found nothing | 404 | `{ "errors": [{ "__typename": "NotFound", "message": "…" }] }` |
+| Bad input (parameters, body, graphql-js, a handler's `badInput`) | 400 | `{ "errors": [{ "message": "…" }] }` |
+| No valid token | 401, `WWW-Authenticate: Bearer` | the token check's message |
+| The token check's bad input (several tenants, none chosen) / not allowed | 400 / 403 | its message |
+| A role or scope not allowed | 403 | the runner's message |
+| An unexpected failure, or the token check throwing | 500 | `Unexpected error.` and nothing else |
+| A method the route doesn't answer | 405, with `Allow` | |
+| An `Accept` that rules out `application/json` | 406 | |
+| A body neither JSON nor form-encoded, or not UTF-8 by its charset | 415 | |
+| A body over the limit | 413 | |
+| An unknown path under `/api/` (with a valid token) | 404 | |
+
+The statuses are the `rest` column of the runner's outcome table.
+
+**Refusals before the body.** The token check runs first, before the route
+is looked up, so a caller without a valid token gets the same 401 whatever
+path, method or body it sends. Every refusal answered before the body is
+read (the token check's, 404, 405, 406, 415, 413 by stated length, a GET with
+a body, a POST with a query string) carries `Connection: close`, and the
+socket is destroyed once the answer is written (`closeConnectionAfterAnswer`
+from graphql-surface), so nothing more is read. A client still sending its
+body may see a reset instead of the answer. `100 Continue` is sent only to a
+request that passed the token check and every header check. Requests
+pipelined on one connection are taken in turn (`takeRequestInTurn`), never
+after a refusal. A token check that throws is logged as
+`logAuthenticateFailure` does.
+
+**Body limit:** 1 MiB by default. A stated length over it is refused before
+any is read; a chunked body is refused as soon as it crosses it; exactly the
+limit is accepted. How long a body may take to arrive is the host's
+`requestTimeout`.
+
+## The OpenAPI document
+
+Generated once at startup, OpenAPI 3.1. Each route's `GET` (queries) has a
+query parameter per argument (`style: form` for lists, `deepObject` for input
+objects); each `POST` takes the same arguments as a JSON or form body. The
+argument schemas come from graphql-input-json-schema, with the framework
+scalars' wire forms. Responses: 200 with the answer's schema (from the same
+shape the surface sends), 404 and 409 where the operation can return them,
+naming its declared errors, and the common refusals. A bearer security
+scheme and an optional `Tenant-Id` header are declared. `info.version` is the
+first 12 hex digits of the SHA-256 of the printed schema, so it changes
+whenever the schema does.
+
+## Choices the plan left open
+
+- Paths are `/api/<operation>`, from the design notes' example.
+- Unknown keys in a JSON body are refused, as unknown parameters are.
+- A declared error's body is the payload itself, so a caller reads
+  `errors[0].__typename` the same way on 404 and 409; every other error body
+  is `{ errors: [{ message }] }`.
+- Which types are entities (and so which fields are links) is decided by the
+  runner's rule (`@spec(path: "entities.…")`), repeated in
+  `src/response-shape.ts` because the runner doesn't export it.
+
+## Tests
+
+```
+npm install
+npm test        # checks the sibling copies, builds, type-checks, runs every test
+npm run test:unit
+```
+
+The database tests start one embedded PostgreSQL 18 cluster per run
+(`test/support/cluster.ts`, copied from service-surfaces-host), give each
+file its own database, and stop the cluster with `pg_ctl` at the end. They
+need Node 24 or later for `--test-global-setup`. The test service is
+`test/fixtures` (folders and notes, with links, declared errors and every
+argument type).
+
+The siblings are installed as copies (`install-links=true`), so they share
+one `graphql`. After rebuilding one, run `npm run refresh-siblings`; `npm
+test` refuses to run against stale copies.
+
+The plan is `C:\agents\solutions\framework-runtime\spec\solution-spec.yaml`,
+component `rest-surface`.
