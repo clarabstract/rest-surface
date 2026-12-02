@@ -16,17 +16,16 @@ import {
 } from 'graphql-command-runner';
 import { callerOrRefusal, type Authenticate, type Caller } from 'jwt-tenant-auth';
 import {
-  TOO_LARGE,
+  DEFAULT_MAX_REQUEST_BODY_SIZE,
+  admitRequest,
   answerAndClose,
   answerMediaType,
   hasBody,
   headersOf,
-  readBody,
-  readMaxRequestBodySize,
+  isBodySizeLimit,
   requestPath,
-  sendContinueIfAsked,
-  takeRequestInTurn,
   utf8MediaType,
+  type Refusal,
 } from 'node-http-refusal';
 import { openApiDocument, type DescribedOperation } from './openapi.ts';
 import { ParameterError, variablesFromParameters } from './parameters.ts';
@@ -80,7 +79,8 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
   }
   if (typeof options?.authenticate !== 'function') problems.push('authenticate must be a function');
   if (typeof options?.serviceName !== 'string' || options.serviceName === '') problems.push('serviceName must be a non-empty string');
-  const limit = readMaxRequestBodySize(options?.maxRequestBodySize, problems);
+  const limit = options?.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
+  if (!isBodySizeLimit(limit)) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
   if (problems.length) throw new TypeError(`The REST surface can't start:\n${problems.map((p) => `- ${p}`).join('\n')}`);
 
   const { authenticate } = options;
@@ -97,37 +97,59 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
   const openApiText = JSON.stringify(openApi);
 
   async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    // The token check comes first: before the route is found or any body is read.
-    const caller = await checkToken(req, res);
-    if (!caller) return;
-    const path = requestPath(req.url);
-    if (path === OPENAPI_PATH) {
-      if (req.method !== 'GET') return refuse(req, res, 405, 'The OpenAPI document answers GET only.', { allow: 'GET' });
-      if (hasBody(req)) return refuse(req, res, 400, 'A GET takes no body.');
-      return send(req, res, 200, openApiText);
-    }
-    const route = path === null ? undefined : routes.get(path);
-    if (!route) return refuse(req, res, 404, 'No route has that path.');
-
-    const allowed = route.info.kind === 'query' ? ['GET', 'POST'] : ['POST'];
-    if (!allowed.includes(req.method ?? '')) {
-      return refuse(req, res, 405, `${route.info.name} answers ${allowed.join(' and ')} only.`, { allow: allowed.join(', ') });
-    }
-    if (!answerMediaType(req.headers.accept, ['application/json'])) return refuse(req, res, 406, 'The answer is application/json, which the Accept header rules out.');
+    let caller!: Caller;
+    let route: Route | undefined;
+    let form = false;
+    // Every check the headers allow, in order, the token check first: before the route is found or any body is
+    // read. Then a POST's body, up to the limit; a GET takes none.
+    const body = await admitRequest(req, res, {
+      body: req.method === 'GET' ? 'none' : 'read',
+      async check() {
+        const checked = await checkToken(req);
+        if ('status' in checked) return checked;
+        caller = checked.caller;
+        const path = requestPath(req.url);
+        if (path === OPENAPI_PATH) {
+          if (req.method !== 'GET') return refusal(req, 405, 'The OpenAPI document answers GET only.', { allow: 'GET' });
+          if (hasBody(req)) return refusal(req, 400, 'A GET takes no body.');
+          return undefined;
+        }
+        route = path === null ? undefined : routes.get(path);
+        if (!route) return refusal(req, 404, 'No route has that path.');
+        const allowed = route.info.kind === 'query' ? ['GET', 'POST'] : ['POST'];
+        if (!allowed.includes(req.method ?? '')) return refusal(req, 405, `${route.info.name} answers ${allowed.join(' and ')} only.`, { allow: allowed.join(', ') });
+        if (!answerMediaType(req.headers.accept, ['application/json'])) return refusal(req, 406, 'The answer is application/json, which the Accept header rules out.');
+        if (req.method === 'GET') return hasBody(req) ? refusal(req, 400, 'A GET takes no body; send its arguments in the query string.') : undefined;
+        if (queryOf(req.url) !== '') return refusal(req, 400, "A POST's arguments go in its body, not the query string.");
+        if (hasBody(req)) {
+          const type = utf8MediaType(req.headers['content-type']);
+          if (type === 'application/x-www-form-urlencoded') form = true;
+          else if (type !== 'application/json') return refusal(req, 415, 'Send the arguments as application/json or application/x-www-form-urlencoded, in UTF-8.');
+        }
+        return undefined;
+      },
+      maxBodySize: limit,
+      tooLarge: () => refusal(req, 413, 'The request body is too large.'),
+    });
+    if (body === undefined) return;
+    if (!route) return send(req, res, 200, openApiText);
 
     let variables: Record<string, unknown>;
-    if (req.method === 'GET') {
-      if (hasBody(req)) return refuse(req, res, 400, 'A GET takes no body; send its arguments in the query string.');
-      try {
-        variables = variablesFromParameters(route.field.args, queryOf(req.url));
-      } catch (error) {
-        if (error instanceof ParameterError) return send(req, res, 400, JSON.stringify({ errors: [{ message: error.message }] }));
-        throw error;
+    try {
+      if (body === true) variables = variablesFromParameters(route.field.args, queryOf(req.url));
+      else {
+        let text: string;
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(body);
+        } catch {
+          return refuse(req, res, refusal(req, 400, 'The request body is not UTF-8.'));
+        }
+        if (text === '') variables = Object.create(null);
+        else variables = form ? variablesFromParameters(route.field.args, text) : variablesFromJson(route.field, text);
       }
-    } else {
-      const read = await readArguments(req, res, route);
-      if (!read) return;
-      variables = read;
+    } catch (error) {
+      if (error instanceof ParameterError) return send(req, res, 400, JSON.stringify({ errors: [{ message: error.message }] }));
+      throw error;
     }
 
     const result = await runner.execute({ document: route.document, variables, operationName: route.info.name, caller });
@@ -143,79 +165,25 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
     return send(req, res, 500, JSON.stringify({ errors: [{ message: MASKED_MESSAGE }] }));
   }
 
-  /** The caller, or undefined once a refusal has been answered. */
-  async function checkToken(req: IncomingMessage, res: ServerResponse): Promise<Caller | undefined> {
+  /** The caller, or the refusal the token check calls for. */
+  async function checkToken(req: IncomingMessage): Promise<{ caller: Caller } | Refusal> {
     const result = await callerOrRefusal(() => authenticate(headersOf(req)), logger, { method: req.method, path: requestPath(req.url) });
-    if (result.ok) return result.caller;
-    if (result.outcome === 'internal') refuse(req, res, 500, MASKED_MESSAGE);
-    else refuse(req, res, outcomeCode(result.outcome, 'rest') as number, result.message, result.outcome === 'unauthenticated' ? { 'www-authenticate': 'Bearer' } : {});
-    return undefined;
-  }
-
-  /** A POST's arguments, from its body; undefined once a refusal has been answered. */
-  async function readArguments(req: IncomingMessage, res: ServerResponse, route: Route): Promise<Record<string, unknown> | undefined> {
-    if (queryOf(req.url) !== '') {
-      refuse(req, res, 400, "A POST's arguments go in its body, not the query string.");
-      return undefined;
-    }
-    let form = false;
-    if (hasBody(req)) {
-      const type = utf8MediaType(req.headers['content-type']);
-      if (type === 'application/x-www-form-urlencoded') form = true;
-      else if (type !== 'application/json') {
-        refuse(req, res, 415, 'Send the arguments as application/json or application/x-www-form-urlencoded, in UTF-8.');
-        return undefined;
-      }
-      if (Number(req.headers['content-length']) > limit) {
-        refuse(req, res, 413, 'The request body is too large.');
-        return undefined;
-      }
-    }
-    // Every check the headers allow has passed, the token check first.
-    sendContinueIfAsked(req, res);
-    let body: Buffer | typeof TOO_LARGE;
-    try {
-      body = await readBody(req, limit);
-    } catch {
-      // The client went away mid-body: nobody to answer.
-      res.destroy();
-      return undefined;
-    }
-    if (body === TOO_LARGE) {
-      refuse(req, res, 413, 'The request body is too large.');
-      return undefined;
-    }
-    let text: string;
-    try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(body);
-    } catch {
-      refuse(req, res, 400, 'The request body is not UTF-8.');
-      return undefined;
-    }
-    try {
-      if (text === '') return Object.create(null);
-      if (form) return variablesFromParameters(route.field.args, text);
-      return variablesFromJson(route.field, text);
-    } catch (error) {
-      if (!(error instanceof ParameterError)) throw error;
-      send(req, res, 400, JSON.stringify({ errors: [{ message: error.message }] }));
-      return undefined;
-    }
+    if (result.ok) return { caller: result.caller };
+    if (result.outcome === 'internal') return refusal(req, 500, MASKED_MESSAGE);
+    return refusal(req, outcomeCode(result.outcome, 'rest') as number, result.message, result.outcome === 'unauthenticated' ? { 'www-authenticate': 'Bearer' } : {});
   }
 
   return {
     pathPrefix: PATH_PREFIX,
     openApi,
-    handle(req, res) {
-      return takeRequestInTurn(req, res, async () => {
-        try {
-          await serve(req, res);
-        } catch (error) {
-          logger.error('the REST surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
-          if (res.headersSent || res.writableEnded) res.destroy();
-          else refuse(req, res, 500, MASKED_MESSAGE);
-        }
-      });
+    async handle(req, res) {
+      try {
+        await serve(req, res);
+      } catch (error) {
+        logger.error('the REST surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
+        if (res.headersSent || res.writableEnded) res.destroy();
+        else refuse(req, res, refusal(req, 500, MASKED_MESSAGE));
+      }
     },
   };
 }
@@ -253,11 +221,13 @@ function send(req: IncomingMessage, res: ServerResponse, status: number, body: s
   res.end(body);
 }
 
-/**
- * Refuses a request whose body hasn't been read: answers, then destroys the
- * connection once the answer is written, so nothing more of it is read.
- */
-function refuse(req: IncomingMessage, res: ServerResponse, status: number, message: string, headers: Record<string, string> = {}): void {
-  answerAndClose(req, res, status, { ...jsonHeaders(req), ...headers }, JSON.stringify({ errors: [{ message }] }));
+/** The answer that refuses a request: after it the connection is closed, so nothing more of the request is read. */
+function refusal(req: IncomingMessage, status: number, message: string, headers: Record<string, string> = {}): Refusal {
+  return { status, headers: { ...jsonHeaders(req), ...headers }, body: JSON.stringify({ errors: [{ message }] }) };
+}
+
+/** Answers with a refusal outside `admitRequest`: once the body has been read, or after a failure. */
+function refuse(req: IncomingMessage, res: ServerResponse, { status, headers, body }: Refusal): void {
+  answerAndClose(req, res, status, headers, body);
 }
 

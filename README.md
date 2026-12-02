@@ -151,8 +151,9 @@ socket is destroyed once the answer is written (`answerAndClose` from
 [node-http-refusal](../node-http-refusal)), so nothing more is read. A client still sending its
 body may see a reset instead of the answer. `100 Continue` is sent only to a
 request that passed the token check and every header check. Requests
-pipelined on one connection are taken in turn (`takeRequestInTurn`), never
-after a refusal. A token check that throws is logged by jwt-tenant-auth's
+pipelined on one connection are taken in turn, never after a refusal. That
+order (turn, checks, refusal or `100 Continue`, then the body) is
+node-http-refusal's `admitRequest`, called with the surface's checks. A token check that throws is logged by jwt-tenant-auth's
 `logAuthenticateFailure`.
 
 **Body limit:** 1 MiB by default. A stated length over it is refused before
