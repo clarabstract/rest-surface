@@ -5,9 +5,8 @@
 import { createHash } from 'node:crypto';
 import { GraphQLNonNull, getNullableType, isInputObjectType, isListType, isNonNullType, printSchema, type GraphQLArgument, type GraphQLField, type GraphQLSchema } from 'graphql';
 import { describeArguments, describeInputType, type JsonSchema } from 'graphql-input-json-schema';
-import type { OperationInfo } from 'graphql-command-runner';
+import type { OperationInfo, ResponseShape } from 'graphql-command-runner';
 import { takesParameters } from './parameters.ts';
-import { declaredErrorNames, type Shape } from './response-shape.ts';
 
 // The framework scalars' wire forms. On the way in an ID may be uppercase; on
 // the way out it is always lowercase, and a date-time is always in UTC.
@@ -66,7 +65,7 @@ function nullable(schema: JsonSchema, isNullable: boolean): JsonSchema {
 }
 
 /** The JSON Schema of an answer of this shape. */
-export function shapeSchema(shape: Shape): JsonSchema {
+export function shapeSchema(shape: ResponseShape): JsonSchema {
   switch (shape.kind) {
     case 'leaf':
       // Described as non-null, so the only null is the one nullable() adds.
@@ -94,18 +93,26 @@ function json(schema: JsonSchema) {
 export interface DescribedOperation {
   info: OperationInfo;
   field: GraphQLField<unknown, unknown>;
-  shape: Shape;
+  shape: ResponseShape;
   path: string;
 }
 
-function responsesFor({ shape }: DescribedOperation) {
+/** The type names of the declared errors a payload shape can carry in its `errors` list. */
+function declaredErrorNames(shape: ResponseShape): string[] {
+  if (shape.kind !== 'object') return [];
+  const errors = shape.fields.find(([key]) => key === 'errors')?.[1];
+  const item = errors?.kind === 'list' ? errors.item : undefined;
+  return item?.kind === 'abstract' ? [...item.members.keys()] : [];
+}
+
+function responsesFor({ info, shape }: DescribedOperation) {
   const answer = shapeSchema(shape);
   const declared = declaredErrorNames(shape);
   const others = declared.filter((name) => name !== 'NotFound');
   const responses: Record<string, unknown> = { '200': { description: 'The operation\'s result.', content: json(answer) } };
-  if (shape.nullable || declared.includes('NotFound')) {
-    // A null result is answered as the NotFound error; a payload carrying NotFound is sent as it is.
-    const notFound = declared.includes('NotFound') ? (shape.nullable ? { anyOf: [answer, ERROR_BODY] } : answer) : ERROR_BODY;
+  if (info.nullIsNotFound || declared.includes('NotFound')) {
+    // A null entity is answered as the NotFound error; a payload carrying NotFound is sent as it is.
+    const notFound = declared.includes('NotFound') ? (info.nullIsNotFound ? { anyOf: [answer, ERROR_BODY] } : answer) : ERROR_BODY;
     responses['404'] = { description: 'Not found: nothing in this tenant has that ID (`NotFound`).', content: json(notFound) };
   }
   if (others.length) {

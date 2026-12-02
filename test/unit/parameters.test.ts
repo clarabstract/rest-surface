@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSchema } from 'graphql';
-import { MAX_PARAMETERS, ParameterError, acceptsJson, variablesFromParameters } from '../../src/index.ts';
+import { MAX_PARAMETERS, ParameterError, variablesFromParameters } from '../../src/index.ts';
 
 const schema = buildSchema(`
   scalar Date
@@ -115,13 +115,3 @@ describe('converting parameters by type', () => {
   });
 });
 
-describe('the Accept header', () => {
-  it('lets the answer be JSON when absent, or when the most specific range covering JSON has q above 0', () => {
-    for (const header of [undefined, '', 'application/json', '*/*', 'application/*', 'text/html, application/json;q=0.1', 'application/json; charset=utf-8']) {
-      assert.equal(acceptsJson(header), true, String(header));
-    }
-    for (const header of ['text/html', 'application/xml', 'application/json;q=0', '*/*;q=0', 'application/json;q=0, */*', 'application/json;q=abc']) {
-      assert.equal(acceptsJson(header), false, header);
-    }
-  });
-});

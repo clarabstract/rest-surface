@@ -1,11 +1,33 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { parse, type DocumentNode, type GraphQLField } from 'graphql';
-import { MASKED_MESSAGE, outcomeCode, outcomeOf, type CommandRunner, type Logger } from 'graphql-command-runner';
-import { closeConnectionAfterAnswer, logAuthenticateFailure, takeRequestInTurn } from 'graphql-surface';
-import type { AuthenticateResult, Caller, RequestHeaders } from 'jwt-tenant-auth';
+import {
+  MASKED_MESSAGE,
+  NOT_FOUND_MESSAGE,
+  NOT_FOUND_TYPENAME,
+  consoleLogger,
+  errorDetails,
+  outcomeCode,
+  outcomeOf,
+  responseShape,
+  withLinksAsIds,
+  type CommandRunner,
+  type Logger,
+} from 'graphql-command-runner';
+import { logAuthenticateFailure, type Authenticate, type AuthenticateResult, type Caller } from 'jwt-tenant-auth';
+import {
+  TOO_LARGE,
+  acceptsJson,
+  answerAndClose,
+  hasBody,
+  headersOf,
+  readBody,
+  requestPath,
+  sendContinueIfAsked,
+  takeRequestInTurn,
+  utf8MediaType,
+} from 'node-http-refusal';
 import { openApiDocument, type DescribedOperation } from './openapi.ts';
 import { ParameterError, variablesFromParameters } from './parameters.ts';
-import { responseShape, toBody } from './response-shape.ts';
 
 /** Every route starts with this: `/api/<operation>`. */
 export const PATH_PREFIX = '/api/';
@@ -14,7 +36,7 @@ export const OPENAPI_PATH = '/api/openapi.json';
 export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 
 /** The token check's `authenticate`, from jwt-tenant-auth. The surface verifies no tokens itself. */
-export type Authenticate = (headers: RequestHeaders) => Promise<AuthenticateResult>;
+export type { Authenticate };
 
 /** What the surface needs of the command runner. */
 export type Runner = Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
@@ -42,15 +64,7 @@ interface Route extends DescribedOperation {
   document: DocumentNode;
 }
 
-const consoleLogger: Logger = {
-  error: (message, details) => console.error(message, details ?? ''),
-  warn: (message, details) => console.warn(message, details ?? ''),
-};
-
 const REFUSED = new Set(['unauthenticated', 'badInput', 'notAllowed']);
-// Node's own test for a request that waits for `100 Continue`.
-const EXPECTS_CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
-const TOO_LARGE = Symbol('too large');
 
 /**
  * The REST surface: one route per operation. Throws a TypeError naming every
@@ -118,15 +132,15 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
     }
 
     const result = await runner.execute({ document: route.document, variables, operationName: route.info.name, caller });
-    const outcome = outcomeOf(result, route.info.name);
+    const outcome = outcomeOf(result, route.info);
     const payload = result.data?.[route.info.name];
-    if (outcome === undefined) return send(req, res, 200, JSON.stringify(toBody(route.shape, payload)));
+    if (outcome === undefined) return send(req, res, 200, JSON.stringify(withLinksAsIds(route.shape, payload)));
     const status = outcomeCode(outcome, 'rest') as number;
     if (result.errors?.length) return send(req, res, status, JSON.stringify({ errors: result.errors.map((e) => ({ message: e.message })) }));
     if (outcome === 'notFound' && payload === null) {
-      return send(req, res, status, JSON.stringify({ errors: [{ __typename: 'NotFound', message: 'Nothing in this tenant has that ID.' }] }));
+      return send(req, res, status, JSON.stringify({ errors: [{ __typename: NOT_FOUND_TYPENAME, message: NOT_FOUND_MESSAGE }] }));
     }
-    if (outcome === 'notFound' || outcome === 'declaredError') return send(req, res, status, JSON.stringify(toBody(route.shape, payload)));
+    if (outcome === 'notFound' || outcome === 'declaredError') return send(req, res, status, JSON.stringify(withLinksAsIds(route.shape, payload)));
     return send(req, res, 500, JSON.stringify({ errors: [{ message: MASKED_MESSAGE }] }));
   }
 
@@ -159,7 +173,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
     }
     let form = false;
     if (hasBody(req)) {
-      const type = mediaType(req.headers['content-type']);
+      const type = utf8MediaType(req.headers['content-type']);
       if (type === 'application/x-www-form-urlencoded') form = true;
       else if (type !== 'application/json') {
         refuse(req, res, 415, 'Send the arguments as application/json or application/x-www-form-urlencoded, in UTF-8.');
@@ -171,7 +185,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
       }
     }
     // Every check the headers allow has passed, the token check first.
-    if (req.httpVersion === '1.1' && EXPECTS_CONTINUE.test(req.headers.expect ?? '')) res.writeContinue();
+    sendContinueIfAsked(req, res);
     let body: Buffer | typeof TOO_LARGE;
     try {
       body = await readBody(req, limit);
@@ -235,120 +249,20 @@ function variablesFromJson(field: GraphQLField<unknown, unknown>, text: string):
   return value as Record<string, unknown>;
 }
 
-/**
- * The body, or TOO_LARGE as soon as it passes `limit` (reading then stops,
- * and the refusal closes the connection). Rejects if the client goes away.
- */
-function readBody(req: IncomingMessage, limit: number): Promise<Buffer | typeof TOO_LARGE> {
-  return new Promise((resolve, reject) => {
-    if (req.destroyed) {
-      reject(new Error('the request closed before its body was read'));
-      return;
-    }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    const done = () => {
-      req.off('data', onData);
-      req.off('end', onEnd);
-      req.off('close', onClose);
-      req.off('error', onClose);
-    };
-    const onData = (chunk: Buffer) => {
-      size += chunk.byteLength;
-      if (size > limit) {
-        done();
-        req.pause();
-        resolve(TOO_LARGE);
-        return;
-      }
-      chunks.push(chunk);
-    };
-    const onEnd = () => {
-      done();
-      resolve(Buffer.concat(chunks));
-    };
-    const onClose = () => {
-      done();
-      reject(new Error('the request closed before its body ended'));
-    };
-    req.on('data', onData);
-    req.on('end', onEnd);
-    req.on('close', onClose);
-    req.on('error', onClose);
-  });
-}
-
-/** The path of an origin-form request target, compared exactly; null for any other form. */
-function requestPath(target: string | undefined): string | null {
-  if (typeof target !== 'string' || target[0] !== '/') return null;
-  const query = target.indexOf('?');
-  return query === -1 ? target : target.slice(0, query);
-}
-
 function queryOf(target: string | undefined): string {
   const query = target?.indexOf('?') ?? -1;
   return query === -1 ? '' : target!.slice(query + 1);
 }
 
-function hasBody(req: IncomingMessage): boolean {
-  const length = req.headers['content-length'];
-  return req.headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
+/** A JSON answer's headers. A GET's answer may be kept only by the caller's own cache. */
+function jsonHeaders(req: IncomingMessage): Record<string, string> {
+  return { 'content-type': 'application/json; charset=utf-8', ...(req.method === 'GET' ? { 'cache-control': 'private' } : {}) };
 }
 
-/** The media type, lowercased; null when absent or when its charset isn't UTF-8. */
-function mediaType(header: string | undefined): string | null {
-  if (!header) return null;
-  const [type = '', ...params] = header.split(';').map((part) => part.trim().toLowerCase());
-  for (const param of params) {
-    const [name, value] = param.split('=').map((part) => part.trim());
-    if (name === 'charset' && value?.replace(/^"|"$/g, '') !== 'utf-8') return null;
-  }
-  return type;
-}
-
-/**
- * Whether an Accept header lets the answer be application/json: the most
- * specific range that covers it (`application/json`, `application/*`, `*\/*`)
- * must have a q above 0. No header accepts anything.
- */
-export function acceptsJson(header: string | undefined): boolean {
-  if (header === undefined || header.trim() === '') return true;
-  let best: { specificity: number; q: number } | undefined;
-  for (const range of header.split(',')) {
-    const [type = '', ...params] = range.split(';').map((part) => part.trim().toLowerCase());
-    const specificity = type === 'application/json' ? 3 : type === 'application/*' ? 2 : type === '*/*' ? 1 : 0;
-    if (specificity === 0) continue;
-    let q = 1;
-    for (const param of params) {
-      const [name, value] = param.split('=').map((part) => part.trim());
-      if (name === 'q') q = Number(value);
-    }
-    if (Number.isNaN(q)) q = 0;
-    if (!best || specificity > best.specificity) best = { specificity, q };
-  }
-  return best !== undefined && best.q > 0;
-}
-
-/** A Node request's headers as the token check reads them: by name, any case. */
-function headersOf(req: IncomingMessage): RequestHeaders {
-  return {
-    get(name: string) {
-      const value = req.headers[name.toLowerCase()];
-      if (value === undefined) return null;
-      return Array.isArray(value) ? value.join(', ') : value;
-    },
-  };
-}
-
-/** Writes a JSON answer. A GET's answer may be kept only by the caller's own cache. */
-function send(req: IncomingMessage, res: ServerResponse, status: number, body: string, headers: Record<string, string> = {}): void {
+/** Writes a JSON answer. */
+function send(req: IncomingMessage, res: ServerResponse, status: number, body: string): void {
   if (res.headersSent || res.writableEnded || res.destroyed) return;
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    ...(req.method === 'GET' ? { 'cache-control': 'private' } : {}),
-    ...headers,
-    'content-length': String(Buffer.byteLength(body)),
-  });
+  res.writeHead(status, { ...jsonHeaders(req), 'content-length': String(Buffer.byteLength(body)) });
   res.end(body);
 }
 
@@ -357,18 +271,6 @@ function send(req: IncomingMessage, res: ServerResponse, status: number, body: s
  * connection once the answer is written, so nothing more of it is read.
  */
 function refuse(req: IncomingMessage, res: ServerResponse, status: number, message: string, headers: Record<string, string> = {}): void {
-  if (res.headersSent || res.writableEnded || res.destroyed) {
-    res.destroy();
-    return;
-  }
-  closeConnectionAfterAnswer(req, res);
-  send(req, res, status, JSON.stringify({ errors: [{ message }] }), { ...headers, connection: 'close' });
-}
-
-function errorDetails(error: unknown): Record<string, unknown> {
-  if (!(error instanceof Error)) return { error: String(error) };
-  const out: Record<string, unknown> = { name: error.name, message: error.message, stack: error.stack };
-  if (error.cause !== undefined) out['cause'] = errorDetails(error.cause);
-  return out;
+  answerAndClose(req, res, status, { ...jsonHeaders(req), ...headers }, JSON.stringify({ errors: [{ message }] }));
 }
 

@@ -70,7 +70,6 @@ doesn't start.
 | `OPENAPI_PATH` | `'/api/openapi.json'` |
 | `DEFAULT_MAX_REQUEST_BODY_SIZE` | `1048576` |
 | `variablesFromParameters(args, text)`, `ParameterError`, `MAX_PARAMETERS` | The parameter parser and its limit |
-| `acceptsJson(header)` | Whether an Accept header lets the answer be JSON |
 
 ## Routes
 
@@ -129,7 +128,7 @@ Every answer is `application/json; charset=utf-8`.
 | --- | --- | --- |
 | Success | 200 | the operation's result: its generated response, each link to another entity as the bare ID (a list of links as a list of IDs) |
 | A declared error in the payload | 409, or 404 for `NotFound` | the payload as it is; its `errors` list holds each error's `__typename` and fields |
-| A query for one record that found nothing | 404 | `{ "errors": [{ "__typename": "NotFound", "message": "…" }] }` |
+| A query for one record (a nullable entity) that found nothing; any other null result is a 200 with `null` | 404 | `{ "errors": [{ "__typename": "NotFound", "message": "…" }] }` |
 | Bad input (parameters, body, graphql-js, a handler's `badInput`) | 400 | `{ "errors": [{ "message": "…" }] }` |
 | No valid token | 401, `WWW-Authenticate: Bearer` | the token check's message |
 | The token check's bad input (several tenants, none chosen) / not allowed | 400 / 403 | its message |
@@ -148,13 +147,13 @@ is looked up, so a caller without a valid token gets the same 401 whatever
 path, method or body it sends. Every refusal answered before the body is
 read (the token check's, 404, 405, 406, 415, 413 by stated length, a GET with
 a body, a POST with a query string) carries `Connection: close`, and the
-socket is destroyed once the answer is written (`closeConnectionAfterAnswer`
-from graphql-surface), so nothing more is read. A client still sending its
+socket is destroyed once the answer is written (`answerAndClose` from
+[node-http-refusal](../node-http-refusal)), so nothing more is read. A client still sending its
 body may see a reset instead of the answer. `100 Continue` is sent only to a
 request that passed the token check and every header check. Requests
 pipelined on one connection are taken in turn (`takeRequestInTurn`), never
-after a refusal. A token check that throws is logged as
-`logAuthenticateFailure` does.
+after a refusal. A token check that throws is logged by jwt-tenant-auth's
+`logAuthenticateFailure`.
 
 **Body limit:** 1 MiB by default. A stated length over it is refused before
 any is read; a chunked body is refused as soon as it crosses it; exactly the
@@ -188,8 +187,9 @@ whenever the schema does.
   `errors[0].__typename` the same way on 404 and 409; every other error body
   is `{ errors: [{ message }] }`.
 - Which types are entities (and so which fields are links) is decided by the
-  runner's rule (`@spec(path: "entities.…")`), repeated in
-  `src/response-shape.ts` because the runner doesn't export it.
+  runner's rule (`@spec(path: "entities.…")`): the answer is the runner's
+  `withLinksAsIds` of its `responseShape`, and the OpenAPI document reads
+  the same shape.
 
 ## Tests
 

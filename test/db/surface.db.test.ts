@@ -40,7 +40,7 @@ describe('the REST surface', () => {
     it('serves one route per operation, and the OpenAPI document', () => {
       assert.deepEqual(
         [...server.surface.paths].sort(),
-        ['addFolder', 'addNote', 'adminReport', 'echo', 'explode', 'note', 'notes', 'refuse', 'renameFolder', 'shout'].map((n) => `/api/${n}`).concat(OPENAPI_PATH).sort(),
+        ['addFolder', 'addNote', 'adminReport', 'echo', 'explode', 'noTags', 'note', 'notes', 'refuse', 'renameFolder', 'shout'].map((n) => `/api/${n}`).concat(OPENAPI_PATH).sort(),
       );
     });
 
@@ -235,6 +235,11 @@ describe('the REST surface', () => {
       assert.deepEqual(missing.body, { note: null, errors: [{ __typename: 'NotFound', message: 'No folder has that ID.' }] });
     });
 
+    it('answers a null result that is not an entity as 200 with null, not as not found', async () => {
+      const { status, body } = await get('/api/noTags');
+      assert.deepEqual([status, body], [200, null]);
+    });
+
     it('answers bad input from a handler with 400 and its message', async () => {
       const { status, body } = await get('/api/refuse?text=x');
       assert.deepEqual([status, body], [400, { errors: [{ message: 'That text is refused.' }] }]);
@@ -374,6 +379,7 @@ describe('the REST surface', () => {
       assert.deepEqual(Object.keys(addNote.responses).sort(), ['200', '400', '401', '403', '404', '405', '406', '409', '413', '415', '500']);
       assert.match(addNote.responses['409'].description, /BodyTaken/);
       assert.equal(doc.paths['/api/notes'].get.responses['404'], undefined);
+      assert.equal(doc.paths['/api/noTags'].get.responses['404'], undefined, 'a null list is not not found');
       assert.ok(doc.paths['/api/note'].get.responses['404']);
     });
 
@@ -391,6 +397,7 @@ describe('the REST surface', () => {
       check('/api/note', 'get', '200', (await get(`/api/note?id=${note.body.note.id}`)).body);
       check('/api/note', 'get', '404', (await get(`/api/note?id=${newWireId()}`)).body);
       check('/api/notes', 'get', '200', (await get('/api/notes')).body);
+      check('/api/noTags', 'get', '200', (await get('/api/noTags')).body);
       check('/api/echo', 'get', '200', (await get('/api/echo?filter[min]=1&at=2026-01-01T00:00:00Z&amount=-1.5&id=' + newWireId())).body);
       const refused = await get('/api/refuse?text=x');
       assert.ok(ajv.validate(doc.components.responses['400'].content['application/json'].schema, refused.body), JSON.stringify(refused.body));
