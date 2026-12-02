@@ -3,7 +3,8 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { MASKED_MESSAGE, newWireId } from 'graphql-command-runner';
-import { DEFAULT_MAX_REQUEST_BODY_SIZE, OPENAPI_PATH } from '../../src/index.ts';
+import { DEFAULT_MAX_REQUEST_BODY_SIZE } from 'node-http-refusal';
+import { OPENAPI_PATH, PATH_PREFIX } from '../../src/index.ts';
 import { SERVICE_NAME, createRunner, migration, runs } from '../fixtures/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { call, chunk, postForm, postJson, rawRequest, requestHead, serveSurface, testAuthenticate, type Answer, type Listening } from '../support/http.ts';
@@ -37,10 +38,12 @@ describe('the REST surface', () => {
   }
 
   describe('routes', () => {
-    it('serves one route per operation, and the OpenAPI document', () => {
+    it('serves every path under /api/: one route per operation, and the OpenAPI document', () => {
+      assert.equal(server.surface.pathPrefix, PATH_PREFIX);
+      assert.ok(OPENAPI_PATH.startsWith(PATH_PREFIX));
       assert.deepEqual(
-        [...server.surface.paths].sort(),
-        ['addFolder', 'addNote', 'adminReport', 'echo', 'explode', 'noTags', 'note', 'notes', 'refuse', 'renameFolder', 'shout'].map((n) => `/api/${n}`).concat(OPENAPI_PATH).sort(),
+        Object.keys(server.surface.openApi['paths'] as object).sort(),
+        ['addFolder', 'addNote', 'adminReport', 'echo', 'explode', 'noTags', 'note', 'notes', 'refuse', 'renameFolder', 'shout'].map((n) => `/api/${n}`).sort(),
       );
     });
 
@@ -201,7 +204,7 @@ describe('the REST surface', () => {
     it('answers a well-formed ID that matches nothing as not found', async () => {
       const { status, body } = await get(`/api/note?id=${newWireId()}`);
       assert.equal(status, 404);
-      assert.deepEqual(body, { errors: [{ __typename: 'NotFound', message: 'Nothing in this tenant has that ID.' }] });
+      assert.deepEqual(body, { errors: [{ __typename: 'NotFound', message: 'Nothing was found in this tenant.' }] });
     });
   });
 
@@ -364,7 +367,7 @@ describe('the REST surface', () => {
     it('is OpenAPI 3.1, describing every route with its parameters and responses', () => {
       assert.equal(doc.openapi, '3.1.0');
       assert.equal(doc.info.title, SERVICE_NAME);
-      assert.deepEqual(Object.keys(doc.paths).sort(), [...server.surface.paths].filter((p) => p !== OPENAPI_PATH).sort());
+      assert.deepEqual(Object.keys(doc.paths).sort(), Object.keys(server.surface.openApi['paths'] as object).sort());
       assert.deepEqual(Object.keys(doc.paths['/api/echo']).sort(), ['get', 'post']);
       assert.deepEqual(Object.keys(doc.paths['/api/addNote']), ['post']);
       const params = doc.paths['/api/echo'].get.parameters;

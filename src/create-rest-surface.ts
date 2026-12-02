@@ -6,6 +6,7 @@ import {
   NOT_FOUND_TYPENAME,
   consoleLogger,
   errorDetails,
+  neverThrowingLogger,
   outcomeCode,
   outcomeOf,
   responseShape,
@@ -13,14 +14,15 @@ import {
   type CommandRunner,
   type Logger,
 } from 'graphql-command-runner';
-import { logAuthenticateFailure, type Authenticate, type AuthenticateResult, type Caller } from 'jwt-tenant-auth';
+import { callerOrRefusal, type Authenticate, type Caller } from 'jwt-tenant-auth';
 import {
   TOO_LARGE,
-  acceptsJson,
   answerAndClose,
+  answerMediaType,
   hasBody,
   headersOf,
   readBody,
+  readMaxRequestBodySize,
   requestPath,
   sendContinueIfAsked,
   takeRequestInTurn,
@@ -33,7 +35,6 @@ import { ParameterError, variablesFromParameters } from './parameters.ts';
 export const PATH_PREFIX = '/api/';
 /** Where the OpenAPI document is served (GET, with a token like any route). */
 export const OPENAPI_PATH = '/api/openapi.json';
-export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 
 /** The token check's `authenticate`, from jwt-tenant-auth. The surface verifies no tokens itself. */
 export type { Authenticate };
@@ -52,9 +53,9 @@ export interface RestSurfaceOptions {
 }
 
 export interface RestSurface {
-  /** Every path the surface answers: one per operation, and the OpenAPI document's. */
-  readonly paths: readonly string[];
-  /** The request listener for any of `paths`, for both `request` and `checkContinue`. */
+  /** Every path the surface answers starts with this: `/api/`. */
+  readonly pathPrefix: string;
+  /** The request listener for every path under `pathPrefix`, for both `request` and `checkContinue`. */
   handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
   /** The OpenAPI 3.1 document, as plain data. */
   readonly openApi: Readonly<Record<string, unknown>>;
@@ -64,7 +65,6 @@ interface Route extends DescribedOperation {
   document: DocumentNode;
 }
 
-const REFUSED = new Set(['unauthenticated', 'badInput', 'notAllowed']);
 
 /**
  * The REST surface: one route per operation. Throws a TypeError naming every
@@ -80,12 +80,11 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
   }
   if (typeof options?.authenticate !== 'function') problems.push('authenticate must be a function');
   if (typeof options?.serviceName !== 'string' || options.serviceName === '') problems.push('serviceName must be a non-empty string');
-  const limit = options?.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
-  if (!Number.isSafeInteger(limit) || limit < 1) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
+  const limit = readMaxRequestBodySize(options?.maxRequestBodySize, problems);
   if (problems.length) throw new TypeError(`The REST surface can't start:\n${problems.map((p) => `- ${p}`).join('\n')}`);
 
   const { authenticate } = options;
-  const logger = options.logger ?? consoleLogger;
+  const logger = neverThrowingLogger(options.logger ?? consoleLogger);
   const routes = new Map<string, Route>();
   for (const info of runner.operations) {
     const root = info.kind === 'query' ? runner.schema.getQueryType() : runner.schema.getMutationType();
@@ -114,7 +113,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
     if (!allowed.includes(req.method ?? '')) {
       return refuse(req, res, 405, `${route.info.name} answers ${allowed.join(' and ')} only.`, { allow: allowed.join(', ') });
     }
-    if (!acceptsJson(req.headers.accept)) return refuse(req, res, 406, 'The answer is application/json, which the Accept header rules out.');
+    if (!answerMediaType(req.headers.accept, ['application/json'])) return refuse(req, res, 406, 'The answer is application/json, which the Accept header rules out.');
 
     let variables: Record<string, unknown>;
     if (req.method === 'GET') {
@@ -146,22 +145,10 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
 
   /** The caller, or undefined once a refusal has been answered. */
   async function checkToken(req: IncomingMessage, res: ServerResponse): Promise<Caller | undefined> {
-    let result: AuthenticateResult;
-    try {
-      result = await authenticate(headersOf(req));
-    } catch (error) {
-      logAuthenticateFailure(logger, error, { method: req.method, path: requestPath(req.url) });
-      refuse(req, res, 500, MASKED_MESSAGE);
-      return undefined;
-    }
-    if (result?.ok === true && result.caller !== null && typeof result.caller === 'object') return result.caller;
-    if (result?.ok === false && REFUSED.has(result.outcome) && typeof result.message === 'string') {
-      const status = outcomeCode(result.outcome, 'rest') as number;
-      refuse(req, res, status, result.message, status === 401 ? { 'www-authenticate': 'Bearer' } : {});
-      return undefined;
-    }
-    logger.error('authenticate returned something that is neither a caller nor a refusal');
-    refuse(req, res, 500, MASKED_MESSAGE);
+    const result = await callerOrRefusal(() => authenticate(headersOf(req)), logger, { method: req.method, path: requestPath(req.url) });
+    if (result.ok) return result.caller;
+    if (result.outcome === 'internal') refuse(req, res, 500, MASKED_MESSAGE);
+    else refuse(req, res, outcomeCode(result.outcome, 'rest') as number, result.message, result.outcome === 'unauthenticated' ? { 'www-authenticate': 'Bearer' } : {});
     return undefined;
   }
 
@@ -217,7 +204,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
   }
 
   return {
-    paths: [...routes.keys(), OPENAPI_PATH],
+    pathPrefix: PATH_PREFIX,
     openApi,
     handle(req, res) {
       return takeRequestInTurn(req, res, async () => {

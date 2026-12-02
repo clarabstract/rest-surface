@@ -113,7 +113,7 @@ function responsesFor({ info, shape }: DescribedOperation) {
   if (info.nullIsNotFound || declared.includes('NotFound')) {
     // A null entity is answered as the NotFound error; a payload carrying NotFound is sent as it is.
     const notFound = declared.includes('NotFound') ? (info.nullIsNotFound ? { anyOf: [answer, ERROR_BODY] } : answer) : ERROR_BODY;
-    responses['404'] = { description: 'Not found: nothing in this tenant has that ID (`NotFound`).', content: json(notFound) };
+    responses['404'] = { description: 'Not found: nothing was found in this tenant (`NotFound`).', content: json(notFound) };
   }
   if (others.length) {
     responses['409'] = {

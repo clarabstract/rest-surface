@@ -27,12 +27,13 @@ const rest = createRestSurface({
   authenticate: tokenCheck.authenticate,   // from createTokenCheck
   serviceName: 'media-wishlist',           // the OpenAPI document's title
   maxRequestBodySize: 1024 * 1024,         // the default
-  logger,                                  // { error, warn }; console by default
+  logger,                                  // { error, warn }; console by default; one that throws is ignored
 });
 
-// rest.paths: every path it answers (one per operation, and the OpenAPI document's).
-// In the host, each is a mount with the same handler:
-for (const path of rest.paths) mounts.push({ path, handle: rest.handle });
+// rest.pathPrefix is '/api/': the router sends every path under it here, and
+// the surface checks the token before it looks the route up, so an unknown
+// /api/ path is refused exactly like a known one. In the host it is a mount:
+mounts.push(rest);
 // And, as for every surface, the server's `checkContinue` goes to the router,
 // so only the surface sends `100 Continue`, after the token check.
 ```
@@ -49,7 +50,7 @@ interface RestSurfaceOptions {
 }
 
 interface RestSurface {
-  readonly paths: readonly string[];
+  readonly pathPrefix: string;            // '/api/'
   handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
   readonly openApi: Readonly<Record<string, unknown>>;
 }
@@ -68,7 +69,6 @@ doesn't start.
 | `createRestSurface(options)` | Above |
 | `PATH_PREFIX` | `'/api/'` |
 | `OPENAPI_PATH` | `'/api/openapi.json'` |
-| `DEFAULT_MAX_REQUEST_BODY_SIZE` | `1048576` |
 | `variablesFromParameters(args, text)`, `ParameterError`, `MAX_PARAMETERS` | The parameter parser and its limit |
 
 ## Routes

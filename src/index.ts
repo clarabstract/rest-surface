@@ -2,7 +2,6 @@ export {
   createRestSurface,
   PATH_PREFIX,
   OPENAPI_PATH,
-  DEFAULT_MAX_REQUEST_BODY_SIZE,
   type Authenticate,
   type RestSurface,
   type RestSurfaceOptions,
