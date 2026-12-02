@@ -130,6 +130,12 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
       },
       maxBodySize: limit,
       tooLarge: () => refusal(req, 413, 'The request body is too large.'),
+      // The generic answer a failure outside an operation gets.
+      failure: { status: 500, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: MASKED_MESSAGE }) },
+    }).catch((error: unknown) => {
+      // admitRequest has answered with `failure` and closed: only the log is left.
+      logger.error('the REST surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
+      return undefined;
     });
     if (body === undefined) return;
     if (!route) return send(req, res, 200, openApiText);

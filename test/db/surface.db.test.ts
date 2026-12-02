@@ -292,6 +292,15 @@ describe('the REST surface', () => {
   });
 
   describe('the token check', () => {
+    it('answers 401, not 404, for a path that is no route when there is no valid token', async () => {
+      for (const token of [undefined, 'forged']) {
+        const { status, headers } = await call(url('/api/x'), token);
+        assert.equal(status, 401, `${token}: what routes exist is not told to a caller without a token`);
+        assert.equal(headers.get('www-authenticate'), 'Bearer');
+      }
+      assert.equal((await call(url('/api/x'), 'member')).status, 404, 'with a token it is not found');
+    });
+
     it('refuses a request without a valid token with 401, the same whether or not the route exists', async () => {
       for (const path of ['/api/shout?text=hi', OPENAPI_PATH, '/api/addFolder', '/api/note?id=' + newWireId()]) {
         for (const token of [undefined, 'forged']) {
