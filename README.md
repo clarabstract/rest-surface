@@ -210,6 +210,3 @@ argument type).
 The siblings are installed as copies (`install-links=true`), so they share
 one `graphql`. After rebuilding one, run `npm run refresh-siblings`; `npm
 test` refuses to run against stale copies.
-
-The plan is `C:\agents\solutions\framework-runtime\spec\solution-spec.yaml`,
-component `rest-surface`.
