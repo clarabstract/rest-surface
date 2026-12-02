@@ -143,6 +143,16 @@ describe('the REST surface', () => {
       assert.equal(({} as Record<string, unknown>)['x'], undefined);
     });
 
+    it('refuses percent-encoding that is not UTF-8, and answers a parse refusal on GET and POST alike, keeping the connection', async () => {
+      const onGet = await get('/api/shout?text=%FF');
+      const onPost = await postForm(url('/api/shout'), 'member', 'text=%FF');
+      for (const answer of [onGet, onPost]) {
+        assert.equal(answer.status, 400);
+        assert.match(answer.body.errors[0].message, /UTF-8/);
+        assert.notEqual(answer.headers.get('connection'), 'close');
+      }
+    });
+
     it('takes a JSON body as it is, explicit nulls included', async () => {
       const { status, body } = await postJson(url('/api/echo'), 'member', { text: null, count: 2, filter: { min: null, colours: ['RED'] } });
       assert.equal(status, 200, JSON.stringify(body));
@@ -354,7 +364,9 @@ describe('the REST surface', () => {
       assert.deepEqual(Object.keys(doc.paths['/api/addNote']), ['post']);
       const params = doc.paths['/api/echo'].get.parameters;
       assert.deepEqual(params[0], { $ref: '#/components/parameters/TenantId' });
-      assert.deepEqual(params.find((p: any) => p.name === 'filter').style, 'deepObject');
+      // Filter holds an input object and filters is a list of them: JSON body only.
+      assert.equal(params.find((p: any) => p.name === 'filter' || p.name === 'filters'), undefined);
+      assert.match(doc.paths['/api/echo'].get.description, /Only a JSON body .* can give filter, filters/);
       assert.deepEqual(params.find((p: any) => p.name === 'count').schema.type, 'integer');
       assert.equal(doc.paths['/api/shout'].get.parameters.find((p: any) => p.name === 'text').required, true);
       const addNote = doc.paths['/api/addNote'].post;

@@ -108,7 +108,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
       try {
         variables = variablesFromParameters(route.field.args, queryOf(req.url));
       } catch (error) {
-        if (error instanceof ParameterError) return refuse(req, res, 400, error.message);
+        if (error instanceof ParameterError) return send(req, res, 400, JSON.stringify({ errors: [{ message: error.message }] }));
         throw error;
       }
     } else {

@@ -16,7 +16,7 @@
 //
 // Values are converted by type and then checked by graphql-js, as any
 // request's variables are.
-import { getNullableType, isEnumType, isInputObjectType, isListType, isNonNullType, type GraphQLArgument, type GraphQLInputType } from 'graphql';
+import { getNullableType, isEnumType, isInputObjectType, isLeafType, isListType, isNonNullType, type GraphQLArgument, type GraphQLInputType } from 'graphql';
 
 /** The most `key=value` pairs one query string or form body may hold. */
 export const MAX_PARAMETERS = 1000;
@@ -54,6 +54,51 @@ function countPairs(text: string): number {
   return count;
 }
 
+/**
+ * The decoded `key=value` pairs of `text`, `+` as a space. Percent-encoding
+ * that isn't valid UTF-8 (`%FF`, `%zz`, a lone `%`) is refused rather than
+ * replaced. Empty pairs (`a=1&&b=2`, a trailing `&`) are skipped.
+ */
+function decodePairs(text: string): [string, string][] {
+  const pairs: [string, string][] = [];
+  if (text === '') return pairs;
+  for (const pair of text.split('&')) {
+    if (pair === '') continue;
+    const equals = pair.indexOf('=');
+    const rawKey = equals === -1 ? pair : pair.slice(0, equals);
+    const rawValue = equals === -1 ? '' : pair.slice(equals + 1);
+    const key = decode(rawKey, rawKey);
+    pairs.push([key, decode(rawValue, key)]);
+  }
+  return pairs;
+}
+
+function decode(text: string, key: string): string {
+  try {
+    return decodeURIComponent(text.replaceAll('+', ' '));
+  } catch {
+    throw new ParameterError(`${quote(key)} holds percent-encoding that isn't valid UTF-8.`);
+  }
+}
+
+/**
+ * Whether an argument of this type can be given as parameters: a scalar or
+ * enum, a list of them, or an input object whose fields are all one of those.
+ * Anything else (a list of input objects, an input object holding another
+ * input object or a list of lists) goes in a JSON body.
+ */
+export function takesParameters(type: GraphQLInputType): boolean {
+  const t = getNullableType(type);
+  if (isInputObjectType(t)) return Object.values(t.getFields()).every((field) => isFlat(field.type));
+  return isFlat(t);
+}
+
+function isFlat(type: GraphQLInputType): boolean {
+  const t = getNullableType(type);
+  if (isListType(t)) return isLeafType(getNullableType(t.ofType));
+  return isLeafType(t);
+}
+
 /** The values given for one argument or one field, and the type they are for. */
 interface Given {
   type: GraphQLInputType;
@@ -71,8 +116,7 @@ export function variablesFromParameters(args: readonly GraphQLArgument[], text: 
   const plain = new Map<string, Given>();
   const objects = new Map<string, Map<string, Given>>();
 
-  for (const [key, value] of new URLSearchParams(text)) {
-    if (key === '') continue; // `a=1&&b=2`, or a trailing `&`
+  for (const [key, value] of decodePairs(text)) {
     const match = KEY.exec(key);
     const arg = match ? argsByName.get(match[1]!) : undefined;
     if (!match || !arg) {

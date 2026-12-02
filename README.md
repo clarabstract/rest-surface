@@ -86,7 +86,7 @@ doesn't start.
 ## Parameters
 
 Query strings and form bodies (`application/x-www-form-urlencoded`) are
-split and decoded by `URLSearchParams`, then converted by the types of the
+split on `&` and `=`, `+` read as a space and percent-decoded strictly (`%FF`, `%zz` or a lone `%` is bad input, never a replacement character), then converted by the types of the
 operation's arguments (`src/parameters.ts`):
 
 | Argument type | From |
@@ -167,7 +167,13 @@ Generated once at startup, OpenAPI 3.1. Each route's `GET` (queries) has a
 query parameter per argument (`style: form` for lists, `deepObject` for input
 objects); each `POST` takes the same arguments as a JSON or form body. The
 argument schemas come from graphql-input-json-schema, with the framework
-scalars' wire forms. Responses: 200 with the answer's schema (from the same
+scalars' wire forms. The query parameters and the form body list only the
+arguments the parameter parser takes (`takesParameters`: a scalar or enum, a
+list of them, or an input object whose fields are all one of those). Any
+other argument, such as a list of input objects or an input object holding
+another, is left out of both, and the GET's description and the form schema's
+say it can only be given in a JSON body (and, when it is required, that the
+operation can only be called that way). Responses: 200 with the answer's schema (from the same
 shape the surface sends), 404 and 409 where the operation can return them,
 naming its declared errors, and the common refusals. A bearer security
 scheme and an optional `Tenant-Id` header are declared. `info.version` is the

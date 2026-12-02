@@ -105,6 +105,11 @@ describe('converting parameters by type', () => {
     refused('&'.repeat(MAX_PARAMETERS), /At most/);
   });
 
+  it('refuses percent-encoding that is not valid UTF-8, rather than replacing it', () => {
+    for (const text of ['text=%FF', 'text=%zz', 'text=%', 'text=a%E2%82', '%FF=1', 'tags=ok&tags=%C0%AF']) refused(text, /UTF-8/);
+    assert.deepEqual(parse('text=%E2%82%AC+x%2B'), { text: '€ x+' });
+  });
+
   it('quotes at most a short piece of a key back', () => {
     refused(`${'x'.repeat(5000)}=1`, /^"x{64}…"/);
   });

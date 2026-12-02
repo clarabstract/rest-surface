@@ -3,9 +3,10 @@
 // included. Arguments are described by graphql-input-json-schema; answers by
 // the same shape the surface sends.
 import { createHash } from 'node:crypto';
-import { getNullableType, isInputObjectType, isListType, printSchema, type GraphQLField, type GraphQLSchema } from 'graphql';
+import { GraphQLNonNull, getNullableType, isInputObjectType, isListType, isNonNullType, printSchema, type GraphQLArgument, type GraphQLField, type GraphQLSchema } from 'graphql';
 import { describeArguments, describeInputType, type JsonSchema } from 'graphql-input-json-schema';
 import type { OperationInfo } from 'graphql-command-runner';
+import { takesParameters } from './parameters.ts';
 import { declaredErrorNames, type Shape } from './response-shape.ts';
 
 // The framework scalars' wire forms. On the way in an ID may be uppercase; on
@@ -68,7 +69,8 @@ function nullable(schema: JsonSchema, isNullable: boolean): JsonSchema {
 export function shapeSchema(shape: Shape): JsonSchema {
   switch (shape.kind) {
     case 'leaf':
-      return nullable(describeInputType(shape.type, { scalars: OUTPUT_SCALARS }), shape.nullable);
+      // Described as non-null, so the only null is the one nullable() adds.
+      return nullable(describeInputType(new GraphQLNonNull(shape.type), { scalars: OUTPUT_SCALARS }), shape.nullable);
     case 'typename':
       return { const: shape.name };
     case 'link':
@@ -116,40 +118,75 @@ function responsesFor({ shape }: DescribedOperation) {
   return responses;
 }
 
-/** A query parameter for each argument: lists as repeated keys, input objects as `name[field]`. */
+/**
+ * The arguments' schema as a query string or form body can carry them: only
+ * the arguments the parameter parser takes (see takesParameters), none
+ * nullable, since a parameter can't say null.
+ */
+function parameterSchema(field: GraphQLField<unknown, unknown>, body: JsonSchema): { properties: Record<string, JsonSchema>; required: string[] } {
+  const all = (body['properties'] ?? {}) as Record<string, JsonSchema>;
+  const names = field.args.filter((arg) => takesParameters(arg.type)).map((arg) => arg.name);
+  const properties = Object.fromEntries(
+    names.map((name) => {
+      const schema = all[name]!;
+      const anyOf = schema['anyOf'] as JsonSchema[] | undefined;
+      return [name, anyOf?.length === 2 && anyOf[1]!['type'] === 'null' ? anyOf[0]! : schema];
+    }),
+  );
+  return { properties, required: ((body['required'] ?? []) as string[]).filter((name) => names.includes(name)) };
+}
+
+/** The arguments only a JSON body can give, and a sentence saying so (empty when there are none). */
+export function jsonOnlyNote(field: GraphQLField<unknown, unknown>): string {
+  const names = field.args.filter((arg) => !takesParameters(arg.type)).map((arg) => arg.name);
+  if (names.length === 0) return '';
+  const required = field.args.filter((arg) => names.includes(arg.name) && isNonNullType(arg.type) && arg.defaultValue === undefined);
+  return (
+    `Only a JSON body (POST, application/json) can give ${names.join(', ')}: a query string or form body can't carry ${names.length > 1 ? 'them' : 'it'}.` +
+    (required.length ? ` Since ${required.map((a) => a.name).join(', ')} is required, this operation can only be called that way.` : '')
+  );
+}
+
+function styleOf(arg: GraphQLArgument): string {
+  return isInputObjectType(getNullableType(arg.type)) ? 'deepObject' : 'form';
+}
+
+/** A query parameter for each argument the parser takes: lists as repeated keys, input objects as `name[field]`. */
 function queryParameters(field: GraphQLField<unknown, unknown>, body: JsonSchema) {
-  const properties = (body['properties'] ?? {}) as Record<string, JsonSchema>;
-  const required = new Set((body['required'] ?? []) as string[]);
-  return field.args.map((arg) => {
-    let schema = properties[arg.name]!;
-    // A query string can't say null: a nullable argument is one left out.
-    const anyOf = schema['anyOf'] as JsonSchema[] | undefined;
-    if (anyOf?.length === 2 && (anyOf[1] as JsonSchema)['type'] === 'null') schema = anyOf[0]!;
-    const isObject = isInputObjectType(getNullableType(arg.type));
-    return {
+  const { properties, required } = parameterSchema(field, body);
+  return field.args
+    .filter((arg) => Object.hasOwn(properties, arg.name))
+    .map((arg) => ({
       name: arg.name,
       in: 'query',
-      required: required.has(arg.name),
+      required: required.includes(arg.name),
       ...(arg.description ? { description: arg.description } : {}),
-      schema,
-      style: isObject ? 'deepObject' : 'form',
+      schema: properties[arg.name],
+      style: styleOf(arg),
       explode: true,
-    };
-  });
+    }));
 }
 
 function requestBody(field: GraphQLField<unknown, unknown>, body: JsonSchema) {
+  const { properties, required } = parameterSchema(field, body);
   const encoding = Object.fromEntries(
     field.args
-      .filter((arg) => isInputObjectType(getNullableType(arg.type)) || isListType(getNullableType(arg.type)))
-      .map((arg) => [arg.name, { style: isInputObjectType(getNullableType(arg.type)) ? 'deepObject' : 'form', explode: true }]),
+      .filter((arg) => Object.hasOwn(properties, arg.name) && (isInputObjectType(getNullableType(arg.type)) || isListType(getNullableType(arg.type))))
+      .map((arg) => [arg.name, { style: styleOf(arg), explode: true }]),
   );
+  const note = jsonOnlyNote(field);
   return {
     required: ((body['required'] ?? []) as string[]).length > 0,
     content: {
       'application/json': { schema: body },
       'application/x-www-form-urlencoded': {
-        schema: body,
+        schema: {
+          type: 'object',
+          properties,
+          ...(required.length ? { required } : {}),
+          additionalProperties: false,
+          ...(note ? { description: note } : {}),
+        },
         ...(Object.keys(encoding).length ? { encoding } : {}),
       },
     },
@@ -168,7 +205,14 @@ export function openApiDocument(schema: GraphQLSchema, serviceName: string, oper
     const tenant = { $ref: '#/components/parameters/TenantId' };
     const item: Record<string, unknown> = {};
     if (op.info.kind === 'query') {
-      item['get'] = { operationId: op.info.name, parameters: [tenant, ...queryParameters(op.field, body)], ...common };
+      const note = jsonOnlyNote(op.field);
+      const description = [op.info.description, note].filter(Boolean).join('\n\n');
+      item['get'] = {
+        operationId: op.info.name,
+        parameters: [tenant, ...queryParameters(op.field, body)],
+        ...common,
+        ...(description ? { description } : {}),
+      };
     }
     item['post'] = {
       operationId: op.info.kind === 'query' ? `${op.info.name}.post` : op.info.name,
