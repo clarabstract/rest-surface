@@ -1,20 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { parse, type DocumentNode, type GraphQLField } from 'graphql';
-import {
-  MASKED_MESSAGE,
-  NOT_FOUND_MESSAGE,
-  NOT_FOUND_TYPENAME,
-  consoleLogger,
-  errorDetails,
-  neverThrowingLogger,
-  outcomeCode,
-  outcomeOf,
-  responseShape,
-  withLinksAsIds,
-  type CommandRunner,
-  type Logger,
-} from 'graphql-command-runner';
-import { callerOrRefusal, type Authenticate, type Caller } from 'jwt-tenant-auth';
+import { isNonNullType, type GraphQLField } from 'graphql';
+import { OUTCOME_CODES, type CommandRunner, type Outcome } from 'graphql-command-runner';
+import { callerOrRefusal, type Caller, type FailureLogger, type TokenCheck } from 'jwt-tenant-auth';
 import {
   DEFAULT_MAX_REQUEST_BODY_SIZE,
   admitRequest,
@@ -35,17 +22,23 @@ export const PATH_PREFIX = '/api/';
 /** Where the OpenAPI document is served (GET, with a token like any route). */
 export const OPENAPI_PATH = '/api/openapi.json';
 
+/** The one message an unexpected failure is answered with: the runner's own for `internal`. */
+export const INTERNAL_MESSAGE = 'Unexpected error.';
+
 /** The token check's `authenticate`, from jwt-tenant-auth. The surface verifies no tokens itself. */
-export type { Authenticate };
+export type Authenticate = TokenCheck['authenticate'];
+
+/** Where the surface logs: `{ error, warn }`. One that throws is ignored. */
+export type Logger = FailureLogger;
 
 /** What the surface needs of the command runner. */
-export type Runner = Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
+export type Runner = Pick<CommandRunner, 'service' | 'execute'>;
 
 export interface RestSurfaceOptions {
   runner: Runner;
   authenticate: Authenticate;
-  /** The OpenAPI document's title. */
-  serviceName: string;
+  /** The OpenAPI document's title. Default: the service's name. */
+  serviceName?: string;
   /** The largest request body accepted, in bytes. 1 MiB by default. */
   maxRequestBodySize?: number;
   logger?: Logger;
@@ -60,8 +53,38 @@ export interface RestSurface {
   readonly openApi: Readonly<Record<string, unknown>>;
 }
 
-interface Route extends DescribedOperation {
-  document: DocumentNode;
+type Route = DescribedOperation;
+
+const consoleLogger: Logger = {
+  error: (message, details) => console.error(message, details ?? {}),
+  warn: (message, details) => console.warn(message, details ?? {}),
+};
+
+/** The logger, with whatever it throws ignored. */
+function neverThrowing(logger: Logger): Logger {
+  return {
+    error(message, details) {
+      try {
+        logger.error(message, details);
+      } catch {}
+    },
+    warn(message, details) {
+      try {
+        logger.warn(message, details);
+      } catch {}
+    },
+  };
+}
+
+/** What is logged of a failure of the surface itself. */
+function errorDetails(error: unknown): Record<string, unknown> {
+  if (error instanceof Error) return { name: error.name, message: error.message, stack: error.stack };
+  return { type: typeof error };
+}
+
+/** An outcome's HTTP status: the `rest` column of the runner's outcome table. */
+function statusOf(outcome: Outcome): number {
+  return OUTCOME_CODES[outcome].rest as number;
 }
 
 
@@ -74,26 +97,31 @@ interface Route extends DescribedOperation {
 export function createRestSurface(options: RestSurfaceOptions): RestSurface {
   const problems: string[] = [];
   const runner = options?.runner;
-  if (!runner?.schema || !Array.isArray(runner.operations) || typeof runner.execute !== 'function') {
-    problems.push('runner must be a command runner with a schema, operations and execute');
+  if (!runner?.service?.schema || !Array.isArray(runner.service.operations) || typeof runner.execute !== 'function') {
+    problems.push('runner must be a command runner, with its service and execute');
   }
   if (typeof options?.authenticate !== 'function') problems.push('authenticate must be a function');
-  if (typeof options?.serviceName !== 'string' || options.serviceName === '') problems.push('serviceName must be a non-empty string');
+  if (options?.serviceName !== undefined && (typeof options.serviceName !== 'string' || options.serviceName === '')) {
+    problems.push('serviceName must be a non-empty string when given');
+  }
   const limit = options?.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
   if (!isBodySizeLimit(limit)) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
   if (problems.length) throw new TypeError(`The REST surface can't start:\n${problems.map((p) => `- ${p}`).join('\n')}`);
 
   const { authenticate } = options;
-  const logger = neverThrowingLogger(options.logger ?? consoleLogger);
+  const logger = neverThrowing(options.logger ?? consoleLogger);
+  const { service } = runner;
   const routes = new Map<string, Route>();
-  for (const info of runner.operations) {
-    const root = info.kind === 'query' ? runner.schema.getQueryType() : runner.schema.getMutationType();
+  for (const info of service.operations) {
+    const root = info.kind === 'query' ? service.schema.getQueryType() : service.schema.getMutationType();
     const field = root?.getFields()[info.name] as GraphQLField<unknown, unknown> | undefined;
     if (!field) throw new TypeError(`The REST surface can't start: the schema has no ${info.kind} ${info.name}`);
     const path = PATH_PREFIX + info.name;
-    routes.set(path, { info, field, path, shape: responseShape(runner.schema, info.responseDocument), document: parse(info.responseDocument) });
+    // An operation that returns one nullable value, whose `ok` result can't hold null, answers null as not found.
+    const nullIsNotFound = !isNonNullType(field.type) && !info.responseShape.nullable;
+    routes.set(path, { info, field, path, nullIsNotFound });
   }
-  const openApi = openApiDocument(runner.schema, options.serviceName, [...routes.values()]);
+  const openApi = openApiDocument(service.schema, options.serviceName ?? service.name, service.description, [...routes.values()]);
   const openApiText = JSON.stringify(openApi);
 
   async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -131,7 +159,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
       maxBodySize: limit,
       tooLarge: () => refusal(req, 413, 'The request body is too large.'),
       // The generic answer a failure outside an operation gets.
-      failure: { status: 500, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: MASKED_MESSAGE }) },
+      failure: { status: 500, headers: { 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify({ errors: [{ message: INTERNAL_MESSAGE }] }) },
     }).catch((error: unknown) => {
       // admitRequest has answered with `failure` and closed: only the log is left.
       logger.error('the REST surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
@@ -158,25 +186,40 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
       throw error;
     }
 
-    const result = await runner.execute({ document: route.document, variables, operationName: route.info.name, caller });
-    const outcome = outcomeOf(result, route.info);
-    const payload = result.data?.[route.info.name];
-    if (outcome === undefined) return send(req, res, 200, JSON.stringify(withLinksAsIds(route.shape, payload)));
-    const status = outcomeCode(outcome, 'rest') as number;
-    if (result.errors?.length) return send(req, res, status, JSON.stringify({ errors: result.errors.map((e) => ({ message: e.message })) }));
-    if (outcome === 'notFound' && payload === null) {
-      return send(req, res, status, JSON.stringify({ errors: [{ __typename: NOT_FOUND_TYPENAME, message: NOT_FOUND_MESSAGE }] }));
+    const result = await runner.execute({ document: route.info.responseDocument, variables, operationName: route.info.name, caller });
+    switch (result.outcome) {
+      case 'ok':
+        // The result is sent unchanged: every field in wire form, each link as a bare ID.
+        return send(req, res, 200, JSON.stringify(result.result));
+      case 'notFound':
+      case 'declaredError':
+        // The payload as it is, its declared errors by type name; for a null entity, the runner's NotFound alone.
+        return send(req, res, statusOf(result.outcome), JSON.stringify(result.result !== null ? result.result : { errors: result.errors }));
+      case 'badInput':
+      case 'notAllowed':
+      case 'missingScope':
+        return send(req, res, statusOf(result.outcome), JSON.stringify({ errors: [{ message: result.message }] }));
+      default:
+        return send(req, res, 500, JSON.stringify({ errors: [{ message: INTERNAL_MESSAGE }] }));
     }
-    if (outcome === 'notFound' || outcome === 'declaredError') return send(req, res, status, JSON.stringify(withLinksAsIds(route.shape, payload)));
-    return send(req, res, 500, JSON.stringify({ errors: [{ message: MASKED_MESSAGE }] }));
   }
 
   /** The caller, or the refusal the token check calls for. */
   async function checkToken(req: IncomingMessage): Promise<{ caller: Caller } | Refusal> {
     const result = await callerOrRefusal(() => authenticate(headersOf(req)), logger, { method: req.method, path: requestPath(req.url) });
     if (result.ok) return { caller: result.caller };
-    if (result.outcome === 'internal') return refusal(req, 500, MASKED_MESSAGE);
-    return refusal(req, outcomeCode(result.outcome, 'rest') as number, result.message, result.outcome === 'unauthenticated' ? { 'www-authenticate': 'Bearer' } : {});
+    switch (result.outcome) {
+      case 'internal':
+        return refusal(req, 500, INTERNAL_MESSAGE);
+      case 'unauthenticated':
+        return refusal(req, statusOf('unauthenticated'), result.message, { 'www-authenticate': 'Bearer' });
+      case 'tenantNotNamed':
+        // Bad input on this surface: a REST request can name its tenant only in the header. The token's
+        // tenants are never sent, and none is picked for the caller, even when only one is listed.
+        return refusal(req, statusOf('badInput'), result.message);
+      default:
+        return refusal(req, statusOf(result.outcome), result.message);
+    }
   }
 
   return {
@@ -188,7 +231,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
       } catch (error) {
         logger.error('the REST surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
         if (res.headersSent || res.writableEnded) res.destroy();
-        else refuse(req, res, refusal(req, 500, MASKED_MESSAGE));
+        else refuse(req, res, refusal(req, 500, INTERNAL_MESSAGE));
       }
     },
   };

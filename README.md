@@ -25,7 +25,7 @@ import { createRestSurface } from 'rest-surface';
 const rest = createRestSurface({
   runner,                                  // from createCommandRunner
   authenticate: tokenCheck.authenticate,   // from createTokenCheck
-  serviceName: 'media-wishlist',           // the OpenAPI document's title
+  serviceName: 'media-wishlist',           // the OpenAPI document's title; the service's name by default
   maxRequestBodySize: 1024 * 1024,         // the default
   logger,                                  // { error, warn }; console by default; one that throws is ignored
 });
@@ -42,11 +42,11 @@ mounts.push(rest);
 function createRestSurface(options: RestSurfaceOptions): RestSurface;
 
 interface RestSurfaceOptions {
-  runner: Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
-  authenticate: (headers: RequestHeaders) => Promise<AuthenticateResult>;
-  serviceName: string;
+  runner: Pick<CommandRunner, 'service' | 'execute'>;
+  authenticate: TokenCheck['authenticate'];   // jwt-tenant-auth 0.2
+  serviceName?: string;
   maxRequestBodySize?: number;
-  logger?: Logger;
+  logger?: Logger;                            // jwt-tenant-auth's FailureLogger: { error, warn }
 }
 
 interface RestSurface {
@@ -69,6 +69,8 @@ doesn't start.
 | `createRestSurface(options)` | Above |
 | `PATH_PREFIX` | `'/api/'` |
 | `OPENAPI_PATH` | `'/api/openapi.json'` |
+| `INTERNAL_MESSAGE` | `'Unexpected error.'`, the one message a 500 carries |
+| `Authenticate`, `Logger`, `Runner`, `RestSurface`, `RestSurfaceOptions` | Types |
 | `variablesFromParameters(args, text)`, `ParameterError`, `MAX_PARAMETERS` | The parameter parser and its limit |
 
 ## Routes
@@ -131,7 +133,8 @@ Every answer is `application/json; charset=utf-8`.
 | A query for one record (a nullable entity) that found nothing; any other null result is a 200 with `null` | 404 | `{ "errors": [{ "__typename": "NotFound", "message": "…" }] }` |
 | Bad input (parameters, body, graphql-js, a handler's `badInput`) | 400 | `{ "errors": [{ "message": "…" }] }` |
 | No valid token | 401, `WWW-Authenticate: Bearer` | the token check's message |
-| The token check's bad input (several tenants, none chosen) / not allowed | 400 / 403 | its message |
+| The token check's bad input (a malformed `Tenant-Id`) / not allowed | 400 / 403 | its message |
+| No `Tenant-Id`, and the token lists several tenants (or one left after a repeat in different case was dropped) and marks no default: `tenantNotNamed` | 400 | the token check's message. The token's tenants are never sent, and the surface never picks one itself, even when only one is listed |
 | A role or scope not allowed | 403 | the runner's message |
 | An unexpected failure, or the token check throwing | 500 | `Unexpected error.` and nothing else |
 | A method the route doesn't answer | 405, with `Allow` | |
@@ -154,7 +157,8 @@ request that passed the token check and every header check. Requests
 pipelined on one connection are taken in turn, never after a refusal. That
 order (turn, checks, refusal or `100 Continue`, then the body) is
 node-http-refusal's `admitRequest`, called with the surface's checks. A token check that throws is logged by jwt-tenant-auth's
-`logAuthenticateFailure`.
+`callerOrRefusal`. Failures inside an operation are logged by the runner's
+`logFailure`, not by the surface.
 
 **Body limit:** 1 MiB by default. A stated length over it is refused before
 any is read; a chunked body is refused as soon as it crosses it; exactly the
@@ -188,9 +192,9 @@ whenever the schema does.
   `errors[0].__typename` the same way on 404 and 409; every other error body
   is `{ errors: [{ message }] }`.
 - Which types are entities (and so which fields are links) is decided by the
-  runner's rule (`@spec(path: "entities.…")`): the answer is the runner's
-  `withLinksAsIds` of its `responseShape`, and the OpenAPI document reads
-  the same shape.
+  runner's rule (`@spec(path: "entities.…")`). The answer is the runner's
+  `result`, sent unchanged, and the OpenAPI document reads the same
+  operation's `responseShape`.
 
 ## Tests
 

@@ -1,0 +1,7 @@
+entity: folder
+description: >
+  A named place a household files its notes in.
+properties:
+  name:
+    type: short-text
+    required: true

@@ -3,36 +3,32 @@
 // schema and the response documents alone.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSchema } from 'graphql';
 import { Ajv2020 } from 'ajv/dist/2020.js';
+import { describeService } from 'graphql-command-runner';
 import { createRestSurface, variablesFromParameters, type Runner } from '../../src/index.ts';
 
-const schema = buildSchema(`
-  enum Colour { RED BLUE }
-  input Inner { depth: Int }
-  input Flat { min: Int, name: String!, colours: [Colour!], ratio: Float, flag: Boolean }
-  input Nested { min: Int, inner: Inner }
-  type Item { name: String!, note: String, tags: [String!]!, maybe: [Int!], count: Int! }
-  type Query {
-    search(text: String!, count: Int, flag: Boolean, colour: Colour, tags: [String!], flat: Flat, nested: Nested, filters: [Flat!]): [Item!]!
-    needsFilters(filters: [Flat!]!): String
-    shout(text: String!): String!
-  }
-`);
-const operations = [
-  {
-    name: 'search',
-    responseDocument:
-      'query search($text: String!, $count: Int, $flag: Boolean, $colour: Colour, $tags: [String!], $flat: Flat, $nested: Nested, $filters: [Flat!]) { search(text: $text, count: $count, flag: $flag, colour: $colour, tags: $tags, flat: $flat, nested: $nested, filters: $filters) { name note tags maybe count } }',
-  },
-  { name: 'needsFilters', responseDocument: 'query needsFilters($filters: [Flat!]!) { needsFilters(filters: $filters) }' },
-  { name: 'shout', responseDocument: 'query shout($text: String!) { shout(text: $text) }' },
-].map((op) => ({ ...op, kind: 'query' as const, description: null, allow: [], effect: null, idempotent: false }));
-const runner = { schema, operations, execute: async () => ({ data: {} }) } as unknown as Runner;
+const service = describeService({
+  name: 'test',
+  entitySpecs: [],
+  schema: `
+    enum Role { MEMBER }
+    enum Colour { RED BLUE }
+    input Inner { depth: Int }
+    input Flat { min: Int, name: String!, colours: [Colour!], ratio: Float, flag: Boolean }
+    input Nested { min: Int, inner: Inner }
+    type Item @spec(path: "value-types.item") { name: String!, note: String, tags: [String!]!, maybe: [Int!], count: Int! }
+    type Query {
+      search(text: String!, count: Int, flag: Boolean, colour: Colour, tags: [String!], flat: Flat, nested: Nested, filters: [Flat!]): [Item!]! @allow(roles: [MEMBER])
+      needsFilters(filters: [Flat!]!): String @allow(roles: [MEMBER])
+      shout(text: String!): String! @allow(roles: [MEMBER])
+    }
+  `,
+});
+const schema = service.schema;
+const runner: Runner = { service, execute: async () => ({ outcome: 'internal', message: 'Unexpected error.', response: {} }) };
 const surface = createRestSurface({
   runner,
   authenticate: async () => ({ ok: false, outcome: 'unauthenticated', message: 'no' }),
-  serviceName: 'test',
 });
 const doc = surface.openApi as any;
 const argsOf = (name: string) => schema.getQueryType()!.getFields()[name]!.args;
@@ -97,6 +93,10 @@ describe('the OpenAPI document describes exactly what the parser takes', () => {
 });
 
 describe('the OpenAPI document describes answers', () => {
+  it('takes its title and description from the service by default', () => {
+    assert.equal(doc.info.title, 'test');
+  });
+
   it('makes only nullable fields and list items nullable', () => {
     const ajv = new Ajv2020({ strict: false, validateFormats: false });
     const shout = doc.paths['/api/shout'].get.responses['200'].content['application/json'].schema;

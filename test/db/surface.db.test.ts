@@ -2,13 +2,14 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { Ajv2020 } from 'ajv/dist/2020.js';
-import { MASKED_MESSAGE, newWireId } from 'graphql-command-runner';
+import type { FailureRecord } from 'graphql-command-runner';
 import { DEFAULT_MAX_REQUEST_BODY_SIZE } from 'node-http-refusal';
-import { OPENAPI_PATH, PATH_PREFIX } from '../../src/index.ts';
+import { INTERNAL_MESSAGE, OPENAPI_PATH, PATH_PREFIX } from '../../src/index.ts';
 import { SERVICE_NAME, createRunner, migration, runs } from '../fixtures/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { call, chunk, postForm, postJson, rawRequest, requestHead, serveSurface, testAuthenticate, type Answer, type Listening } from '../support/http.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
+import { newWireId } from '../support/ids.ts';
 
 const WIRE_ID = /^[0-7][0-9a-hjkmnp-tv-z]{25}$/;
 
@@ -16,6 +17,7 @@ describe('the REST surface', () => {
   let db: TestDatabase;
   let server: Listening;
   const logger = memoryLogger();
+  const failures: FailureRecord[] = [];
   const auth = testAuthenticate(SERVICE_NAME);
   const url = (path: string) => `${server.url}${path}`;
   const get = (path: string, token = 'member', headers: Record<string, string> = {}) => call(url(path), token, { headers });
@@ -23,7 +25,7 @@ describe('the REST surface', () => {
   before(async () => {
     db = await createTestDatabase('rest');
     await db.migrate(migration(ROLES.service));
-    const runner = await createRunner(db.connect(ROLES.service), logger);
+    const runner = await createRunner(db.connect(ROLES.service), failures);
     server = await serveSurface({ runner, authenticate: auth.authenticate, serviceName: SERVICE_NAME, logger });
   });
   after(async () => {
@@ -204,15 +206,18 @@ describe('the REST surface', () => {
     it('answers a well-formed ID that matches nothing as not found', async () => {
       const { status, body } = await get(`/api/note?id=${newWireId()}`);
       assert.equal(status, 404);
-      assert.deepEqual(body, { errors: [{ __typename: 'NotFound', message: 'Nothing was found in this tenant.' }] });
+      assert.deepEqual(Object.keys(body), ['errors']);
+      assert.equal(body.errors.length, 1);
+      assert.equal(body.errors[0].__typename, 'NotFound');
+      assert.equal(typeof body.errors[0].message, 'string');
     });
   });
 
   describe('outcomes', () => {
-    it('returns the generated response, with links as bare IDs and fields that take arguments left out', async () => {
+    it('returns the runner\'s result unchanged, with links as bare IDs', async () => {
       const folder = await addFolder('inbox');
       const first = await postJson(url('/api/addNote'), 'member', { body: 'first', colour: 'RED', folderId: folder });
-      assert.equal(first.status, 200, JSON.stringify([first.body, logger.entries.at(-1)]));
+      assert.equal(first.status, 200, JSON.stringify([first.body, failures.at(-1)]));
       const firstId = first.body.note.id;
       const other = await addFolder('other');
       const second = await postJson(url('/api/addNote'), 'member', { body: 'second', colour: 'BLUE', folderId: folder, alsoInIds: [other, folder] });
@@ -221,7 +226,6 @@ describe('the REST surface', () => {
       assert.deepEqual(second.body, { note: { id: second.body.note.id, body: 'second', colour: 'BLUE', folder, alsoIn: [other, folder] }, errors: [] });
       const read = await get(`/api/note?id=${second.body.note.id}`);
       assert.deepEqual(read.body, second.body.note);
-      assert.equal(Object.hasOwn(read.body, 'excerpt'), false);
     });
 
     it('answers a declared error with its code, carrying its type name and fields in the body', async () => {
@@ -257,8 +261,8 @@ describe('the REST surface', () => {
 
     it('answers an unexpected failure with 500 and nothing about it', async () => {
       const { status, body } = await get('/api/explode');
-      assert.deepEqual([status, body], [500, { errors: [{ message: MASKED_MESSAGE }] }]);
-      assert.ok(logger.entries.some((e) => JSON.stringify(e).includes('secret internal detail')), 'logged for the operator');
+      assert.deepEqual([status, body], [500, { errors: [{ message: INTERNAL_MESSAGE }] }]);
+      assert.ok(failures.some((f) => f.operation === 'explode'), 'logged for the operator, by the runner');
     });
 
     it('keeps each tenant to its own rows', async () => {
@@ -319,10 +323,23 @@ describe('the REST surface', () => {
     });
 
     it('answers the token check\'s other refusals with their codes, and its failure as a masked 500', async () => {
-      assert.equal((await get('/api/shout?text=hi', 'two-tenants')).status, 400);
+      assert.equal((await get('/api/shout?text=hi', 'bad-tenant')).status, 400);
       assert.equal((await get('/api/shout?text=hi', 'other-tenant')).status, 403);
       const failed = await get('/api/shout?text=hi', 'throws');
-      assert.deepEqual([failed.status, failed.body], [500, { errors: [{ message: MASKED_MESSAGE }] }]);
+      assert.deepEqual([failed.status, failed.body], [500, { errors: [{ message: INTERNAL_MESSAGE }] }]);
+    });
+
+    it('answers a request that names no tenant, when the token can\'t settle on one, as bad input, picking none itself', async () => {
+      const before = { shout: runs.get('shout') ?? 0, addFolder: runs.get('addFolder') ?? 0 };
+      for (const token of ['two-tenants', 'one-left']) {
+        for (const answer of [await get('/api/shout?text=hi', token), await postJson(url('/api/addFolder'), token, { name: 'nowhere' }), await get(OPENAPI_PATH, token)]) {
+          assert.equal(answer.status, 400, token);
+          assert.deepEqual(answer.body, { errors: [{ message: 'Name the tenant with Tenant-Id.' }] }, `${token}: the tenants are not sent`);
+          assert.ok(!JSON.stringify(answer.body).includes(auth.home), token);
+          assert.equal(answer.headers.get('connection'), 'close', `${token}: refused before the body`);
+        }
+      }
+      assert.deepEqual({ shout: runs.get('shout') ?? 0, addFolder: runs.get('addFolder') ?? 0 }, before, 'nothing ran, not even in the one tenant listed');
     });
 
     it('refuses before any of the body arrives, sends no 100 Continue, and closes the connection', async () => {

@@ -1,0 +1,17 @@
+entity: note
+description: >
+  A short text a household keeps, filed in one folder and listed in others.
+properties:
+  body:
+    type: long-text
+    required: true
+  colour:
+    type: one-of
+    values: [red, blue]
+    required: true
+  folder:
+    type: entities.folder
+    required: true
+  also-in:
+    meaning: the other folders it is listed in
+    type: entities.folder

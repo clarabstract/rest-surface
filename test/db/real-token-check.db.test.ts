@@ -4,11 +4,11 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createTokenCheck } from 'jwt-tenant-auth';
 import { startLocalIssuer, type LocalIssuer } from 'jwt-tenant-auth/local-issuer';
-import { newWireId } from 'graphql-command-runner';
-import { SERVICE_NAME, createRunner, migration } from '../fixtures/service.ts';
+import { SERVICE_NAME, createRunner, migration, runs } from '../fixtures/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { call, serveSurface, type Listening } from '../support/http.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
+import { newWireId } from '../support/ids.ts';
 
 const AUDIENCE = 'https://notes.test/';
 
@@ -25,7 +25,7 @@ describe('the surface with the real token check', () => {
     await db.migrate(migration(ROLES.service));
     issuer = await startLocalIssuer({ mode: 'test' });
     const tokenCheck = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
-    server = await serveSurface({ runner: await createRunner(db.connect(ROLES.service), memoryLogger()), authenticate: tokenCheck.authenticate, serviceName: SERVICE_NAME, logger: memoryLogger() });
+    server = await serveSurface({ runner: await createRunner(db.connect(ROLES.service)), authenticate: tokenCheck.authenticate, serviceName: SERVICE_NAME, logger: memoryLogger() });
   });
   after(async () => {
     await server?.close();
@@ -49,5 +49,28 @@ describe('the surface with the real token check', () => {
     }
     const { status } = await call(`${server.url}/api/shout?text=hi`, undefined, { headers: { cookie: `token=${await token()}` } });
     assert.equal(status, 401);
+  });
+
+  it('refuses a token that lists several tenants and marks no default, when the request names none, as bad input', async () => {
+    const other = newWireId();
+    const several = await issuer.issueToken({ audience: AUDIENCE, userId, tenants: { [home]: ['MEMBER'], [other]: ['MEMBER'] }, scopes });
+    const before = runs.get('shout') ?? 0;
+    const { status, body } = await call(`${server.url}/api/shout?text=hi`, several);
+    assert.equal(status, 400);
+    assert.equal(body.errors.length, 1);
+    assert.ok(!JSON.stringify(body).includes(home) && !JSON.stringify(body).includes(other), 'the tenants are not sent');
+    assert.equal(runs.get('shout') ?? 0, before);
+    const named = await call(`${server.url}/api/shout?text=hi`, several, { headers: { 'tenant-id': other } });
+    assert.deepEqual([named.status, named.body], [200, 'HI']);
+  });
+
+  it('picks no tenant itself when only one is left after one listed twice in different case is dropped', async () => {
+    const twice = '01jdq8m2k4t9v6x3c5b7n0p2r9';
+    const upper = twice.toUpperCase();
+    const token = await issuer.issueToken({ audience: AUDIENCE, userId, tenants: { [twice]: ['MEMBER'], [upper]: ['MEMBER'], [home]: ['MEMBER'] }, scopes });
+    const before = runs.get('shout') ?? 0;
+    const { status } = await call(`${server.url}/api/shout?text=hi`, token);
+    assert.equal(status, 400);
+    assert.equal(runs.get('shout') ?? 0, before, 'not run in the one tenant left');
   });
 });

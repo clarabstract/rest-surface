@@ -2,7 +2,7 @@ import net from 'node:net';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
-import { newWireId } from 'graphql-command-runner';
+import { newWireId } from './ids.ts';
 import { createRestSurface, type RestSurface, type RestSurfaceOptions } from '../../src/index.ts';
 
 export interface Listening {
@@ -148,8 +148,10 @@ export interface TestCaller {
 /**
  * A stand-in for jwt-tenant-auth's `authenticate`, reading only the
  * Authorization header: `member`, `admin` and `neighbour` (a member of
- * another tenant) are callers; `two-tenants` and `other-tenant` get the
- * badInput and notAllowed refusals; `throws` is a fault of the token check.
+ * another tenant) are callers; `two-tenants` and `one-left` name no tenant
+ * and get `tenantNotNamed` (with two tenants to choose from, and with one);
+ * `bad-tenant` and `other-tenant` get the badInput and notAllowed refusals;
+ * `throws` is a fault of the token check.
  */
 export function testAuthenticate(serviceName: string) {
   const scopes = [`${serviceName}:read`, `${serviceName}:write`];
@@ -165,11 +167,13 @@ export function testAuthenticate(serviceName: string) {
     calls++;
     const token = /^Bearer (\S+)$/.exec(headers.get('authorization') ?? '')?.[1];
     if (token === 'throws') throw new Error('issuer keys unavailable');
-    if (token === 'two-tenants') return { ok: false, outcome: 'badInput', message: 'Name the tenant with Tenant-Id.' };
+    if (token === 'two-tenants') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: [home, newWireId()] };
+    if (token === 'one-left') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: [home] };
+    if (token === 'bad-tenant') return { ok: false, outcome: 'badInput', message: 'Tenant-Id is not an ID.' };
     if (token === 'other-tenant') return { ok: false, outcome: 'notAllowed', message: 'The token does not list that tenant.' };
     const caller = token ? callers.get(token) : undefined;
     if (caller) return { ok: true, caller, tenants: [caller.tenantId] };
     return { ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' };
   };
-  return { callers, authenticate, calls: () => calls };
+  return { callers, home, authenticate, calls: () => calls };
 }

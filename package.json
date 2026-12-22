@@ -1,6 +1,6 @@
 {
   "name": "rest-surface",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "The REST surface of a service: one HTTP route per operation of its GraphQL schema, with the token check before a route is found or a body read, typed parameter conversion, a request body limit, and an OpenAPI 3.1 document",
   "license": "MIT",
@@ -30,7 +30,7 @@
     "graphql": "16.15.0",
     "graphql-command-runner": "0.1.0",
     "graphql-input-json-schema": "0.1.0",
-    "jwt-tenant-auth": "0.1.0",
+    "jwt-tenant-auth": "0.2.0",
     "node-http-refusal": "0.1.0"
   },
   "devDependencies": {

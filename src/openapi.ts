@@ -3,9 +3,10 @@
 // included. Arguments are described by graphql-input-json-schema; answers by
 // the same shape the surface sends.
 import { createHash } from 'node:crypto';
-import { GraphQLNonNull, getNullableType, isInputObjectType, isListType, isNonNullType, printSchema, type GraphQLArgument, type GraphQLField, type GraphQLSchema } from 'graphql';
+import { GraphQLNonNull, getNullableType, isEnumType, isInputObjectType, isListType, isNonNullType, isScalarType, printSchema, type GraphQLArgument, type GraphQLField, type GraphQLSchema } from 'graphql';
 import { describeArguments, describeInputType, type JsonSchema } from 'graphql-input-json-schema';
-import type { OperationInfo, ResponseShape } from 'graphql-command-runner';
+import type { ObjectShape, OperationDescription, ResponseShape } from 'graphql-command-runner';
+import { TENANT_HEADER } from 'jwt-tenant-auth';
 import { takesParameters } from './parameters.ts';
 
 // The framework scalars' wire forms. On the way in an ID may be uppercase; on
@@ -50,7 +51,7 @@ const ERROR_BODY: JsonSchema = {
 
 /** The routes' common refusals, each with the error body. */
 const COMMON_RESPONSES: Record<string, string> = {
-  '400': 'Bad input: a parameter or body the operation can\'t take, or arguments its handler refused.',
+  '400': 'Bad input: a parameter or body the operation can\'t take, arguments its handler refused, a malformed Tenant-Id, or no Tenant-Id from a token that lists several tenants and marks no default.',
   '401': 'No valid bearer token.',
   '403': 'The caller may not run this operation in this tenant, or the token lacks the scope it needs.',
   '405': 'A method the route doesn\'t answer.',
@@ -65,25 +66,33 @@ function nullable(schema: JsonSchema, isNullable: boolean): JsonSchema {
 }
 
 /** The JSON Schema of an answer of this shape. */
-export function shapeSchema(shape: ResponseShape): JsonSchema {
+export function shapeSchema(schema: GraphQLSchema, shape: ResponseShape): JsonSchema {
   switch (shape.kind) {
-    case 'leaf':
+    case 'scalar':
+    case 'enum': {
+      const type = schema.getType(shape.type);
+      if (!isScalarType(type) && !isEnumType(type)) throw new TypeError(`The REST surface can't start: the schema has no ${shape.kind} ${shape.type}`);
       // Described as non-null, so the only null is the one nullable() adds.
-      return nullable(describeInputType(new GraphQLNonNull(shape.type), { scalars: OUTPUT_SCALARS }), shape.nullable);
-    case 'typename':
-      return { const: shape.name };
-    case 'link':
-      return nullable({ ...ID_OUT, description: `The ID of the linked ${shape.type.name}.` }, shape.nullable);
-    case 'list':
-      return nullable({ type: 'array', items: shapeSchema(shape.item) }, shape.nullable);
-    case 'object': {
-      const properties = Object.fromEntries(shape.fields.map(([key, field]) => [key, shapeSchema(field)]));
-      const schema = { type: 'object', properties, required: shape.fields.map(([key]) => key), additionalProperties: false };
-      return nullable(shape.type.description ? { ...schema, description: shape.type.description } : schema, shape.nullable);
+      return nullable(describeInputType(new GraphQLNonNull(type), { scalars: OUTPUT_SCALARS }), shape.nullable);
     }
-    case 'abstract':
-      return nullable({ oneOf: [...shape.members.values()].map((member) => shapeSchema({ ...member, nullable: false })) }, shape.nullable);
+    case 'link':
+      return nullable({ ...ID_OUT, description: `The ID of the linked ${shape.type}.` }, shape.nullable);
+    case 'list':
+      return nullable({ type: 'array', items: shapeSchema(schema, shape.item) }, shape.nullable);
+    case 'object':
+      return nullable(objectSchema(schema, shape), shape.nullable);
+    case 'errors':
+      return nullable({ type: 'array', items: { oneOf: shape.members.map((member) => objectSchema(schema, member, member.type)) } }, shape.nullable);
   }
+}
+
+/** An object's schema: its fields in schema order, and `__typename` first for a declared error. */
+function objectSchema(schema: GraphQLSchema, shape: ObjectShape, typename?: string): JsonSchema {
+  const properties: Record<string, JsonSchema> = typename === undefined ? {} : { __typename: { const: typename } };
+  for (const field of shape.fields) properties[field.name] = shapeSchema(schema, field.shape);
+  const result: JsonSchema = { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+  const description = schema.getType(shape.type)?.description;
+  return description ? { ...result, description } : result;
 }
 
 function json(schema: JsonSchema) {
@@ -91,28 +100,29 @@ function json(schema: JsonSchema) {
 }
 
 export interface DescribedOperation {
-  info: OperationInfo;
+  info: OperationDescription;
   field: GraphQLField<unknown, unknown>;
-  shape: ResponseShape;
   path: string;
+  /** It returns one nullable value, and null is answered as not found. */
+  nullIsNotFound: boolean;
 }
 
 /** The type names of the declared errors a payload shape can carry in its `errors` list. */
 function declaredErrorNames(shape: ResponseShape): string[] {
   if (shape.kind !== 'object') return [];
-  const errors = shape.fields.find(([key]) => key === 'errors')?.[1];
-  const item = errors?.kind === 'list' ? errors.item : undefined;
-  return item?.kind === 'abstract' ? [...item.members.keys()] : [];
+  const errors = shape.fields.find((field) => field.name === 'errors')?.shape;
+  return errors?.kind === 'errors' ? errors.members.map((member) => member.type) : [];
 }
 
-function responsesFor({ info, shape }: DescribedOperation) {
-  const answer = shapeSchema(shape);
+function responsesFor(schema: GraphQLSchema, { info, nullIsNotFound }: DescribedOperation) {
+  const shape = info.responseShape;
+  const answer = shapeSchema(schema, shape);
   const declared = declaredErrorNames(shape);
   const others = declared.filter((name) => name !== 'NotFound');
   const responses: Record<string, unknown> = { '200': { description: 'The operation\'s result.', content: json(answer) } };
-  if (info.nullIsNotFound || declared.includes('NotFound')) {
+  if (nullIsNotFound || declared.includes('NotFound')) {
     // A null entity is answered as the NotFound error; a payload carrying NotFound is sent as it is.
-    const notFound = declared.includes('NotFound') ? (info.nullIsNotFound ? { anyOf: [answer, ERROR_BODY] } : answer) : ERROR_BODY;
+    const notFound = declared.includes('NotFound') ? (nullIsNotFound ? { anyOf: [answer, ERROR_BODY] } : answer) : ERROR_BODY;
     responses['404'] = { description: 'Not found: nothing was found in this tenant (`NotFound`).', content: json(notFound) };
   }
   if (others.length) {
@@ -201,13 +211,13 @@ function requestBody(field: GraphQLField<unknown, unknown>, body: JsonSchema) {
 }
 
 /** The OpenAPI 3.1 document for the given operations. */
-export function openApiDocument(schema: GraphQLSchema, serviceName: string, operations: readonly DescribedOperation[]): JsonSchema {
+export function openApiDocument(schema: GraphQLSchema, serviceName: string, description: string | null, operations: readonly DescribedOperation[]): JsonSchema {
   const paths: Record<string, unknown> = {};
   for (const op of operations) {
     const body = describeArguments(op.field, { scalars: INPUT_SCALARS });
     const common = {
       ...(op.info.description ? { description: op.info.description } : {}),
-      responses: responsesFor(op),
+      responses: responsesFor(schema, op),
     };
     const tenant = { $ref: '#/components/parameters/TenantId' };
     const item: Record<string, unknown> = {};
@@ -235,7 +245,7 @@ export function openApiDocument(schema: GraphQLSchema, serviceName: string, oper
       title: serviceName,
       // Changes whenever the schema does.
       version: createHash('sha256').update(printSchema(schema)).digest('hex').slice(0, 12),
-      ...(schema.description ? { description: schema.description } : {}),
+      ...(description ? { description } : {}),
     },
     security: [{ bearer: [] }],
     paths,
@@ -243,10 +253,11 @@ export function openApiDocument(schema: GraphQLSchema, serviceName: string, oper
       securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } },
       parameters: {
         TenantId: {
-          name: 'Tenant-Id',
+          name: TENANT_HEADER,
           in: 'header',
           required: false,
-          description: 'The tenant the request is for. Left out, the token\'s default tenant, or its only one.',
+          description:
+            'The tenant the request is for. Left out, the token\'s default tenant, or else the only one it lists. A token that lists several and marks no default must name one here, or the request is refused as bad input (400).',
           schema: { type: 'string' },
         },
       },
