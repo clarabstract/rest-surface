@@ -133,14 +133,14 @@ Every answer is `application/json; charset=utf-8`.
 | A declared error in the payload | 409, or 404 for `NotFound` | the payload as it is; its `errors` list holds each error's `__typename` and fields |
 | A query for one record (a nullable entity) that found nothing; any other null result is a 200 with `null` | 404 | `{ "errors": [{ "__typename": "NotFound", "message": "…" }] }` |
 | Bad input (parameters, body, graphql-js, a handler's `badInput`) | 400 | `{ "errors": [{ "message": "…" }] }` |
-| No valid token | 401, `WWW-Authenticate: Bearer` | the token check's message |
+| No valid token | 401, `WWW-Authenticate: Bearer` | always `A valid bearer token is required.` (`UNAUTHENTICATED_MESSAGE`), so the body stays under 1 KiB whatever the token check says |
 | The token check's bad input (a malformed `Tenant-Id`) / not allowed | 400 / 403 | its message |
 | No `Tenant-Id`, and the token lists several tenants (or one left after a repeat in different case was dropped) and marks no default: `tenantNotNamed` | 400 | the token check's message. The token's tenants are never sent, and the surface never picks one itself, even when only one is listed |
 | A role or scope not allowed | 403 | the runner's message |
 | An unexpected failure, or the token check throwing | 500 | `Unexpected error.` and nothing else |
 | A method the route doesn't answer | 405, with `Allow` | |
 | An `Accept` that rules out `application/json` | 406 | |
-| A body neither JSON nor form-encoded, or not UTF-8 by its charset | 415 | |
+| A body neither JSON nor form-encoded, or not UTF-8 by its charset, or compressed (any `Content-Encoding` but `identity`) | 415 | |
 | A body over the limit | 413 | |
 | An unknown path under `/api/` (with a valid token) | 404 | |
 
@@ -161,7 +161,10 @@ node-http-refusal's `admitRequest`, called with the surface's checks. A token ch
 `callerOrRefusal`. Failures inside an operation are logged by the runner's
 `logFailure`, not by the surface.
 
-**Body limit:** 1 MiB by default. A stated length over it is refused before
+**Body limit:** 1 MiB by default. Nothing decompresses a body: one with a
+`Content-Encoding` other than `identity` is refused (415) after the token
+check and before any of it is read, so the limit holds for all the surface
+reads. A stated length over it is refused before
 any is read; a chunked body is refused as soon as it crosses it; exactly the
 limit is accepted. How long a body may take to arrive is the host's
 `requestTimeout`.

@@ -167,6 +167,7 @@ export function testAuthenticate(serviceName: string) {
     calls++;
     const token = /^Bearer (\S+)$/.exec(headers.get('authorization') ?? '')?.[1];
     if (token === 'throws') throw new Error('issuer keys unavailable');
+    if (token === 'wordy') return { ok: false, outcome: 'unauthenticated', message: 'The token was refused. '.repeat(200) };
     if (token === 'two-tenants') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: [home, newWireId()] };
     if (token === 'one-left') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: [home] };
     if (token === 'bad-tenant') return { ok: false, outcome: 'badInput', message: 'Tenant-Id is not an ID.' };

@@ -25,6 +25,9 @@ export const OPENAPI_PATH = '/api/openapi.json';
 /** The one message an unexpected failure is answered with: the runner's own for `internal`. */
 export const INTERNAL_MESSAGE = 'Unexpected error.';
 
+/** The message of every 401. */
+export const UNAUTHENTICATED_MESSAGE = 'A valid bearer token is required.';
+
 /** The token check's `authenticate`, from jwt-tenant-auth. The surface verifies no tokens itself. */
 export type Authenticate = TokenCheck['authenticate'];
 
@@ -151,6 +154,9 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
         if (req.method === 'GET') return hasBody(req) ? refusal(req, 400, 'A GET takes no body; send its arguments in the query string.') : undefined;
         if (queryOf(req.url) !== '') return refusal(req, 400, "A POST's arguments go in its body, not the query string.");
         if (hasBody(req)) {
+          // Nothing here decompresses a body, so a compressed one is refused rather than taken as it is: the body
+          // limit then holds for everything the surface reads.
+          if (!isIdentityEncoding(req.headers['content-encoding'])) return refusal(req, 415, 'Send the body uncompressed: no Content-Encoding.');
           const type = utf8MediaType(req.headers['content-type']);
           if (type === 'application/x-www-form-urlencoded') form = true;
           else if (type !== 'application/json') return refusal(req, 415, 'Send the arguments as application/json or application/x-www-form-urlencoded, in UTF-8.');
@@ -213,7 +219,9 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
       case 'internal':
         return refusal(req, 500, INTERNAL_MESSAGE);
       case 'unauthenticated':
-        return refusal(req, statusOf('unauthenticated'), result.message, { 'www-authenticate': 'Bearer' });
+        // A fixed sentence, so the refusal of a request without a valid token stays well under 1 KiB whatever
+        // the token check's own message says.
+        return refusal(req, statusOf('unauthenticated'), UNAUTHENTICATED_MESSAGE, { 'www-authenticate': 'Bearer' });
       case 'tenantNotNamed':
         // Bad input on this surface: a REST request can name its tenant only in the header. The token's
         // tenants are never sent, and none is picked for the caller, even when only one is listed.
@@ -252,6 +260,12 @@ function variablesFromJson(field: GraphQLField<unknown, unknown>, text: string):
     if (!names.has(key)) throw new ParameterError(`${JSON.stringify(key.slice(0, 64))} is not an argument this operation takes.`);
   }
   return value as Record<string, unknown>;
+}
+
+/** No Content-Encoding, or only `identity`. */
+function isIdentityEncoding(header: string | undefined): boolean {
+  if (header === undefined) return true;
+  return header.split(',').every((coding) => coding.trim().toLowerCase() === 'identity' || coding.trim() === '');
 }
 
 function queryOf(target: string | undefined): string {

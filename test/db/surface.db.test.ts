@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FailureRecord } from 'graphql-command-runner';
 import { DEFAULT_MAX_REQUEST_BODY_SIZE } from 'node-http-refusal';
-import { INTERNAL_MESSAGE, OPENAPI_PATH, PATH_PREFIX } from '../../src/index.ts';
+import { INTERNAL_MESSAGE, OPENAPI_PATH, PATH_PREFIX, UNAUTHENTICATED_MESSAGE } from '../../src/index.ts';
 import { SERVICE_NAME, createRunner, migration, runs } from '../fixtures/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { call, chunk, postForm, postJson, rawRequest, requestHead, serveSurface, testAuthenticate, type Answer, type Listening } from '../support/http.ts';
@@ -329,6 +329,18 @@ describe('the REST surface', () => {
       }
     });
 
+    it('keeps a refusal without a valid token under 1 KiB, whatever the token check\'s message', async () => {
+      for (const token of [undefined, 'forged', 'wordy']) {
+        for (const path of ['/api/shout?text=hi', '/api/x', OPENAPI_PATH]) {
+          const raw = await rawRequest(server.port, requestHead('GET', path, token ? { authorization: `Bearer ${token}` } : {}));
+          assert.equal(raw.status, 401, `${token} ${path}`);
+          const body = raw.raw.slice(raw.raw.indexOf('\r\n\r\n') + 4);
+          assert.ok(Buffer.byteLength(body, 'latin1') <= 1024, `${token} ${path}: ${body.length} bytes`);
+          assert.deepEqual(JSON.parse(body), { errors: [{ message: UNAUTHENTICATED_MESSAGE }] });
+        }
+      }
+    });
+
     it('takes the token only as a bearer token in Authorization, never from a cookie or the query string', async () => {
       assert.equal((await call(url('/api/shout?text=hi'), undefined, { headers: { cookie: 'token=member; authorization=Bearer member' } })).status, 401);
       assert.equal((await call(url('/api/shout?text=hi&access_token=member'), undefined)).status, 401);
@@ -384,6 +396,21 @@ describe('the REST surface', () => {
   });
 
   describe('the request body limit', () => {
+    it('refuses a compressed body after the token check, before reading it, since nothing decompresses it', async () => {
+      const before = runs.get('addFolder') ?? 0;
+      for (const encoding of ['gzip', 'br', 'deflate', 'zstd', 'identity, gzip', 'x-anything']) {
+        const head = requestHead('POST', '/api/addFolder', { authorization: 'Bearer member', 'content-type': 'application/json', 'content-encoding': encoding, 'content-length': '12' });
+        const result = await rawRequest(server.port, head, { body: '{"name":"z"}', bodyDelayMs: 1500 });
+        assert.equal(result.status, 415, encoding);
+        assert.ok(result.firstByteMs! < 1000, `${encoding}: refused before the body`);
+      }
+      const noToken = await rawRequest(server.port, requestHead('POST', '/api/addFolder', { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '12' }), { body: '{"name":"z"}', bodyDelayMs: 1500 });
+      assert.equal(noToken.status, 401, 'the token check comes first');
+      assert.equal(runs.get('addFolder') ?? 0, before);
+      const identity = await call(url('/api/addFolder'), 'member', { method: 'POST', body: '{"name":"plain"}', headers: { 'content-type': 'application/json', 'content-encoding': 'identity' } });
+      assert.equal(identity.status, 200);
+    });
+
     it('refuses a stated length over the limit with 413 before reading any of it', async () => {
       const head = requestHead('POST', '/api/addFolder', { authorization: 'Bearer member', 'content-type': 'application/json', 'content-length': String(DEFAULT_MAX_REQUEST_BODY_SIZE + 1) });
       const result = await rawRequest(server.port, head, { body: 'x', bodyDelayMs: 1500 });
