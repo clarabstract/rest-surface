@@ -140,7 +140,7 @@ Every answer is `application/json; charset=utf-8`.
 | An unexpected failure, or the token check throwing | 500 | `Unexpected error.` and nothing else |
 | A method the route doesn't answer | 405, with `Allow` | |
 | An `Accept` that rules out `application/json` | 406 | |
-| A body neither JSON nor form-encoded, or not UTF-8 by its charset, or compressed (any `Content-Encoding` but `identity`) | 415 | |
+| A body neither JSON nor form-encoded, or not UTF-8 by its charset, or compressed (any `Content-Encoding` but `identity`, or any `Transfer-Encoding` but `chunked` alone) | 415 | |
 | A body over the limit | 413 | |
 | An unknown path under `/api/` (with a valid token) | 404 | |
 
@@ -162,8 +162,9 @@ node-http-refusal's `admitRequest`, called with the surface's checks. A token ch
 `logFailure`, not by the surface.
 
 **Body limit:** 1 MiB by default. Nothing decompresses a body: one with a
-`Content-Encoding` other than `identity` is refused (415) after the token
-check and before any of it is read, so the limit holds for all the surface
+`Content-Encoding` other than `identity`, or a `Transfer-Encoding` other
+than `chunked` alone (Node hands over `gzip, chunked` still compressed), is
+refused (415) after the token check and before any of it is read, so the limit holds for all the surface
 reads. A stated length over it is refused before
 any is read; a chunked body is refused as soon as it crosses it; exactly the
 limit is accepted. How long a body may take to arrive is the host's

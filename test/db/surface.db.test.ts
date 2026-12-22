@@ -1,6 +1,7 @@
 // The REST surface over HTTP, with the real command runner against Postgres.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { gzipSync } from 'node:zlib';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FailureRecord } from 'graphql-command-runner';
 import { DEFAULT_MAX_REQUEST_BODY_SIZE } from 'node-http-refusal';
@@ -404,9 +405,17 @@ describe('the REST surface', () => {
         assert.equal(result.status, 415, encoding);
         assert.ok(result.firstByteMs! < 1000, `${encoding}: refused before the body`);
       }
+      for (const encoding of ['gzip, chunked', 'deflate, chunked', 'x-anything, chunked']) {
+        const head = requestHead('POST', '/api/addFolder', { authorization: 'Bearer member', 'content-type': 'application/json', 'transfer-encoding': encoding });
+        const result = await rawRequest(server.port, head, { body: chunk(gzipSync('{"name":"z"}')), bodyDelayMs: 1500 });
+        assert.equal(result.status, 415, `Transfer-Encoding: ${encoding}`);
+        assert.ok(result.firstByteMs! < 1000, `${encoding}: refused before the body`);
+      }
+      const chunked = await rawRequest(server.port, requestHead('POST', '/api/addFolder', { authorization: 'Bearer member', 'content-type': 'application/json', 'transfer-encoding': 'Chunked', connection: 'close' }), { body: chunk('{"name":"chunked"}') });
+      assert.equal(chunked.status, 200, 'chunked alone is taken');
       const noToken = await rawRequest(server.port, requestHead('POST', '/api/addFolder', { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '12' }), { body: '{"name":"z"}', bodyDelayMs: 1500 });
       assert.equal(noToken.status, 401, 'the token check comes first');
-      assert.equal(runs.get('addFolder') ?? 0, before);
+      assert.equal(runs.get('addFolder') ?? 0, before + 1, 'only the chunked one ran');
       const identity = await call(url('/api/addFolder'), 'member', { method: 'POST', body: '{"name":"plain"}', headers: { 'content-type': 'application/json', 'content-encoding': 'identity' } });
       assert.equal(identity.status, 200);
     });

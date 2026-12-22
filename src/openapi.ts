@@ -72,7 +72,7 @@ const COMMON_RESPONSES: Record<string, string> = {
   '405': 'A method the route doesn\'t answer.',
   '406': 'An Accept header that rules out application/json.',
   '413': 'A request body over the limit.',
-  '415': 'A request body that is neither JSON nor form-encoded UTF-8, or is compressed (any Content-Encoding but identity).',
+  '415': 'A request body that is neither JSON nor form-encoded UTF-8, or is compressed (any Content-Encoding but identity, or any Transfer-Encoding but chunked alone).',
   '500': 'An unexpected failure. Nothing about it is sent.',
 };
 

@@ -157,6 +157,8 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
           // Nothing here decompresses a body, so a compressed one is refused rather than taken as it is: the body
           // limit then holds for everything the surface reads.
           if (!isIdentityEncoding(req.headers['content-encoding'])) return refusal(req, 415, 'Send the body uncompressed: no Content-Encoding.');
+          // Node takes `Transfer-Encoding: gzip, chunked` and hands over the body still compressed.
+          if (!isChunkedOnly(req.headers['transfer-encoding'])) return refusal(req, 415, 'Send the body uncompressed: no Transfer-Encoding but chunked.');
           const type = utf8MediaType(req.headers['content-type']);
           if (type === 'application/x-www-form-urlencoded') form = true;
           else if (type !== 'application/json') return refusal(req, 415, 'Send the arguments as application/json or application/x-www-form-urlencoded, in UTF-8.');
@@ -266,6 +268,11 @@ function variablesFromJson(field: GraphQLField<unknown, unknown>, text: string):
 function isIdentityEncoding(header: string | undefined): boolean {
   if (header === undefined) return true;
   return header.split(',').every((coding) => coding.trim().toLowerCase() === 'identity' || coding.trim() === '');
+}
+
+/** No Transfer-Encoding, or `chunked` alone. */
+function isChunkedOnly(header: string | undefined): boolean {
+  return header === undefined || header.trim().toLowerCase() === 'chunked';
 }
 
 function queryOf(target: string | undefined): string {
