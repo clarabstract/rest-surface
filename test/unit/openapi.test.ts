@@ -11,7 +11,11 @@ const service = describeService({
   name: 'test',
   entitySpecs: [],
   schema: `
+    """The service the OpenAPI tests describe."""
+    schema { query: Query }
     enum Role { MEMBER }
+    """An email address, as the service writes it."""
+    scalar Email
     enum Colour { RED BLUE }
     input Inner { depth: Int }
     input Flat { min: Int, name: String!, colours: [Colour!], ratio: Float, flag: Boolean }
@@ -21,6 +25,7 @@ const service = describeService({
       search(text: String!, count: Int, flag: Boolean, colour: Colour, tags: [String!], flat: Flat, nested: Nested, filters: [Flat!]): [Item!]! @allow(roles: [MEMBER])
       needsFilters(filters: [Flat!]!): String @allow(roles: [MEMBER])
       shout(text: String!): String! @allow(roles: [MEMBER])
+      contact(email: Email!): Email @allow(roles: [MEMBER])
     }
   `,
 });
@@ -32,7 +37,7 @@ const surface = createRestSurface({
 });
 const doc = surface.openApi as any;
 const argsOf = (name: string) => schema.getQueryType()!.getFields()[name]!.args;
-const NAMES = ['search', 'needsFilters', 'shout'];
+const NAMES = ['search', 'needsFilters', 'shout', 'contact'];
 
 /** A value of a leaf schema, as parameter text. */
 function sample(schema: any): string {
@@ -95,6 +100,19 @@ describe('the OpenAPI document describes exactly what the parser takes', () => {
 describe('the OpenAPI document describes answers', () => {
   it('takes its title and description from the service by default', () => {
     assert.equal(doc.info.title, 'test');
+    assert.equal(doc.info.description, 'The service the OpenAPI tests describe.');
+  });
+
+  it('describes a scalar the service declares as any string, in arguments and answers', () => {
+    const contact = doc.paths['/api/contact'].get;
+    assert.deepEqual(contact.parameters.find((p: any) => p.name === 'email').schema, { type: 'string', description: 'An email address, as the service writes it.' });
+    assert.deepEqual(contact.responses['200'].content['application/json'].schema, {
+      anyOf: [{ type: 'string', description: 'An email address, as the service writes it.' }, { type: 'null' }],
+    });
+  });
+
+  it('says a 401 carries WWW-Authenticate: Bearer', () => {
+    assert.equal(doc.components.responses['401'].headers['WWW-Authenticate'].schema.const, 'Bearer');
   });
 
   it('makes only nullable fields and list items nullable', () => {

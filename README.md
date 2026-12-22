@@ -58,9 +58,9 @@ interface RestSurface {
 
 It throws a `TypeError` naming every problem with the options, and
 graphql-input-json-schema's error for an argument it can't describe (a
-custom scalar other than the framework's `Date`, `DateTime`, `Decimal` and
-`Cursor`, or a recursive input type), so a service that can't be described
-doesn't start.
+recursive input type), so a service that can't be described doesn't start. A
+scalar the service declares itself is described as any string, as the runner
+treats it.
 
 ## Exports
 
@@ -80,7 +80,8 @@ doesn't start.
   `POST`, with them in the body (for inputs too deep for a query string).
   It runs read-only either way.
 - A **mutation** answers `POST` only.
-- `GET /api/openapi.json`: the OpenAPI document. It needs a token like any
+- `GET /api/openapi.json`: the OpenAPI document. Like every route, it refuses
+  an `Accept` that rules out `application/json` (406). It needs a token like any
   route: only the host's login discovery document is served without one.
 - Every answer to a `GET` carries `Cache-Control: private`.
 

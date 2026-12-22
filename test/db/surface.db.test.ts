@@ -252,11 +252,20 @@ describe('the REST surface', () => {
       assert.deepEqual([status, body], [400, { errors: [{ message: 'That text is refused.' }] }]);
     });
 
-    it('answers a role not allowed with 403, and a missing scope with 403', async () => {
-      assert.equal((await get('/api/adminReport')).status, 403);
+    it('answers a role not allowed with 403, and a missing scope with 403, each with the runner\'s message', async () => {
+      const role = await get('/api/adminReport');
+      assert.equal(role.status, 403);
       assert.equal((await get('/api/adminReport', 'admin')).status, 200);
       const reader = await postJson(url('/api/addFolder'), 'reader', { name: 'x' });
       assert.equal(reader.status, 403);
+      for (const answer of [role, reader]) {
+        assert.deepEqual(Object.keys(answer.body), ['errors']);
+        assert.equal(answer.body.errors.length, 1);
+        assert.equal(typeof answer.body.errors[0].message, 'string');
+        assert.notEqual(answer.body.errors[0].message, INTERNAL_MESSAGE);
+      }
+      assert.notEqual(role.body.errors[0].message, reader.body.errors[0].message, 'a missing role and a missing scope are told apart');
+      assert.match(reader.body.errors[0].message, /notes:write/);
     });
 
     it('answers an unexpected failure with 500 and nothing about it', async () => {
@@ -303,6 +312,9 @@ describe('the REST surface', () => {
         assert.equal(headers.get('www-authenticate'), 'Bearer');
       }
       assert.equal((await call(url('/api/x'), 'member')).status, 404, 'with a token it is not found');
+      for (const [token, status] of [['two-tenants', 400], ['one-left', 400], ['bad-tenant', 400], ['other-tenant', 403]] as const) {
+        assert.equal((await call(url('/api/x'), token)).status, status, `${token}: the token check's refusal comes before the route lookup`);
+      }
     });
 
     it('refuses a request without a valid token with 401, the same whether or not the route exists', async () => {
@@ -351,6 +363,17 @@ describe('the REST surface', () => {
       assert.ok(result.closedMs! < 1500, 'and closed the connection');
     });
 
+    it('refuses a request that names no tenant before any of the body arrives, too', async () => {
+      for (const token of ['two-tenants', 'one-left']) {
+        const head = requestHead('POST', '/api/addFolder', { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': '13', expect: '100-continue' });
+        const result = await rawRequest(server.port, head, { body: '{"name":"no"}', bodyDelayMs: 1500, waitMs: 3000 });
+        assert.equal(result.status, 400, token);
+        assert.doesNotMatch(result.raw, /100 Continue/);
+        assert.ok(result.firstByteMs! < 1000, `${token}: answered before the body was sent (${result.firstByteMs} ms)`);
+        assert.ok(result.closedMs! < 1500, `${token}: and closed the connection`);
+      }
+    });
+
     it('sends 100 Continue to a caller with a valid token, then runs the call', async () => {
       const body = '{"name":"continued"}';
       const head = requestHead('POST', '/api/addFolder', { authorization: 'Bearer member', 'content-type': 'application/json', 'content-length': String(body.length), expect: '100-continue', connection: 'close' });
@@ -384,6 +407,10 @@ describe('the REST surface', () => {
 
   describe('the OpenAPI document', () => {
     let doc: any;
+    it('refuses an Accept that rules out JSON, as every route does', async () => {
+      assert.equal((await get(OPENAPI_PATH, 'member', { accept: 'text/html' })).status, 406);
+    });
+
     before(async () => {
       const answer: Answer = await get(OPENAPI_PATH);
       assert.equal(answer.status, 200);
@@ -428,8 +455,15 @@ describe('the REST surface', () => {
       check('/api/notes', 'get', '200', (await get('/api/notes')).body);
       check('/api/noTags', 'get', '200', (await get('/api/noTags')).body);
       check('/api/echo', 'get', '200', (await get('/api/echo?filter[min]=1&at=2026-01-01T00:00:00Z&amount=-1.5&id=' + newWireId())).body);
-      const refused = await get('/api/refuse?text=x');
-      assert.ok(ajv.validate(doc.components.responses['400'].content['application/json'].schema, refused.body), JSON.stringify(refused.body));
+      const common = (status: string, body: unknown) =>
+        assert.ok(ajv.validate(doc.components.responses[status].content['application/json'].schema, body), `${status}: ${ajv.errorsText()}\n${JSON.stringify(body)}`);
+      common('400', (await get('/api/refuse?text=x')).body);
+      common('400', (await get('/api/shout?text=hi', 'two-tenants')).body);
+      common('401', (await get('/api/shout?text=hi', 'forged')).body);
+      common('403', (await get('/api/adminReport')).body);
+      common('403', (await postJson(url('/api/addFolder'), 'reader', { name: 'x' })).body);
+      common('500', (await get('/api/explode')).body);
+      common('500', (await get('/api/shout?text=hi', 'throws')).body);
     });
   });
 });

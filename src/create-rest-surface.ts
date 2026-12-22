@@ -91,8 +91,8 @@ function statusOf(outcome: Outcome): number {
 /**
  * The REST surface: one route per operation. Throws a TypeError naming every
  * problem with the options, and graphql-input-json-schema's errors for an
- * argument it can't describe (a custom scalar other than the framework's, a
- * recursive input type).
+ * argument it can't describe (a recursive input type). A scalar the service
+ * declares is described as any string.
  */
 export function createRestSurface(options: RestSurfaceOptions): RestSurface {
   const problems: string[] = [];
@@ -139,6 +139,7 @@ export function createRestSurface(options: RestSurfaceOptions): RestSurface {
         const path = requestPath(req.url);
         if (path === OPENAPI_PATH) {
           if (req.method !== 'GET') return refusal(req, 405, 'The OpenAPI document answers GET only.', { allow: 'GET' });
+          if (!answerMediaType(req.headers.accept, ['application/json'])) return refusal(req, 406, 'The answer is application/json, which the Accept header rules out.');
           if (hasBody(req)) return refusal(req, 400, 'A GET takes no body.');
           return undefined;
         }

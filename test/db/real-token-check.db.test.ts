@@ -69,8 +69,9 @@ describe('the surface with the real token check', () => {
     const upper = twice.toUpperCase();
     const token = await issuer.issueToken({ audience: AUDIENCE, userId, tenants: { [twice]: ['MEMBER'], [upper]: ['MEMBER'], [home]: ['MEMBER'] }, scopes });
     const before = runs.get('shout') ?? 0;
-    const { status } = await call(`${server.url}/api/shout?text=hi`, token);
+    const { status, body } = await call(`${server.url}/api/shout?text=hi`, token);
     assert.equal(status, 400);
+    assert.ok(!JSON.stringify(body).includes(home), 'the tenant left is not sent');
     assert.equal(runs.get('shout') ?? 0, before, 'not run in the one tenant left');
   });
 });

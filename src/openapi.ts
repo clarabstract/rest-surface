@@ -31,6 +31,21 @@ const OUTPUT_SCALARS: Record<string, JsonSchema> = {
   Decimal: { ...DECIMAL, pattern: '^-?[0-9]+(\\.[0-9]+)?$' },
 };
 
+const BUILT_IN_SCALARS = new Set(['String', 'Int', 'Float', 'Boolean', 'ID']);
+
+/**
+ * The framework's scalars, and each scalar the service's schema declares as any string: the runner checks
+ * none of such a scalar's own rules, and sends it as the handler gave it.
+ */
+function scalarsOf(schema: GraphQLSchema, framework: Record<string, JsonSchema>): Record<string, JsonSchema> {
+  const scalars = { ...framework };
+  for (const type of Object.values(schema.getTypeMap())) {
+    if (!isScalarType(type) || BUILT_IN_SCALARS.has(type.name) || Object.hasOwn(scalars, type.name)) continue;
+    scalars[type.name] = type.description ? { type: 'string', description: type.description } : { type: 'string' };
+  }
+  return scalars;
+}
+
 const ERROR_BODY: JsonSchema = {
   type: 'object',
   properties: {
@@ -51,7 +66,7 @@ const ERROR_BODY: JsonSchema = {
 
 /** The routes' common refusals, each with the error body. */
 const COMMON_RESPONSES: Record<string, string> = {
-  '400': 'Bad input: a parameter or body the operation can\'t take, arguments its handler refused, a malformed Tenant-Id, or no Tenant-Id from a token that lists several tenants and marks no default.',
+  '400': 'Bad input: a parameter or body the operation can\'t take, arguments its handler refused, a malformed Tenant-Id, or no Tenant-Id from a token that marks no default tenant and lists several (or one left after a tenant listed twice in different case was dropped).',
   '401': 'No valid bearer token.',
   '403': 'The caller may not run this operation in this tenant, or the token lacks the scope it needs.',
   '405': 'A method the route doesn\'t answer.',
@@ -73,7 +88,7 @@ export function shapeSchema(schema: GraphQLSchema, shape: ResponseShape): JsonSc
       const type = schema.getType(shape.type);
       if (!isScalarType(type) && !isEnumType(type)) throw new TypeError(`The REST surface can't start: the schema has no ${shape.kind} ${shape.type}`);
       // Described as non-null, so the only null is the one nullable() adds.
-      return nullable(describeInputType(new GraphQLNonNull(type), { scalars: OUTPUT_SCALARS }), shape.nullable);
+      return nullable(describeInputType(new GraphQLNonNull(type), { scalars: scalarsOf(schema, OUTPUT_SCALARS) }), shape.nullable);
     }
     case 'link':
       return nullable({ ...ID_OUT, description: `The ID of the linked ${shape.type}.` }, shape.nullable);
@@ -214,7 +229,7 @@ function requestBody(field: GraphQLField<unknown, unknown>, body: JsonSchema) {
 export function openApiDocument(schema: GraphQLSchema, serviceName: string, description: string | null, operations: readonly DescribedOperation[]): JsonSchema {
   const paths: Record<string, unknown> = {};
   for (const op of operations) {
-    const body = describeArguments(op.field, { scalars: INPUT_SCALARS });
+    const body = describeArguments(op.field, { scalars: scalarsOf(schema, INPUT_SCALARS) });
     const common = {
       ...(op.info.description ? { description: op.info.description } : {}),
       responses: responsesFor(schema, op),
@@ -257,12 +272,19 @@ export function openApiDocument(schema: GraphQLSchema, serviceName: string, desc
           in: 'header',
           required: false,
           description:
-            'The tenant the request is for. Left out, the token\'s default tenant, or else the only one it lists. A token that lists several and marks no default must name one here, or the request is refused as bad input (400).',
+            'The tenant the request is for. Left out, the token\'s default tenant, or else the only one it lists. A token that marks no default and lists several, or lists one after another listed twice in different case was dropped, must name one here, or the request is refused as bad input (400).',
           schema: { type: 'string' },
         },
       },
       responses: Object.fromEntries(
-        Object.entries(COMMON_RESPONSES).map(([status, description]) => [status, { description, content: json(ERROR_BODY) }]),
+        Object.entries(COMMON_RESPONSES).map(([status, description]) => [
+          status,
+          {
+            description,
+            ...(status === '401' ? { headers: { 'WWW-Authenticate': { description: 'Always `Bearer`.', schema: { type: 'string', const: 'Bearer' } } } } : {}),
+            content: json(ERROR_BODY),
+          },
+        ]),
       ),
     },
   };
