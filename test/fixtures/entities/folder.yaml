@@ -1,6 +1,7 @@
 entity: folder
 description: >
   A named place a household files its notes in.
+label: "{properties.name}"
 properties:
   name:
     type: short-text

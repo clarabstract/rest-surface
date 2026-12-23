@@ -1,6 +1,7 @@
 entity: note
 description: >
   A short text a household keeps, filed in one folder and listed in others.
+label: "{properties.body}"
 properties:
   body:
     type: long-text
